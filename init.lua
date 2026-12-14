@@ -1,0 +1,1405 @@
+vim.opt.wrap = false
+
+vim.opt.number = true
+vim.opt.relativenumber = false
+
+vim.keymap.set({'n', 'i', 'v'}, '<F3>', function()
+	vim.opt.relativenumber = not vim.opt.relativenumber:get()
+end,  { desc = "Toggle absolute/relative line number" })
+
+
+
+
+vim.g.netrw_winsize = 30
+do
+  local api = vim.api
+  local netrw = vim.fn["netrw#Call"]
+
+  local function is_editor(win, tab)
+    if not api.nvim_win_is_valid(win) or api.nvim_win_get_tabpage(win) ~= tab then
+      return false
+    end
+    local buf = api.nvim_win_get_buf(win)
+    return api.nvim_win_get_config(win).relative == "" and not vim.wo[win].previewwindow
+      and vim.bo[buf].buftype == "" and vim.bo[buf].filetype ~= "netrw"
+  end
+
+  vim.keymap.set({ "n", "i", "v" }, "<F2>", function()
+    local origin = api.nvim_get_current_win()
+    local previous = vim.g.netrw_chgwin or -1
+    local ok, err = pcall(vim.cmd, "Lexplore")
+    vim.g.netrw_chgwin = previous
+    if not ok then
+      error(err, 0)
+    end
+    if vim.bo.filetype == "netrw" and vim.t.netrw_lexbufnr == api.nvim_get_current_buf() then
+      vim.t.nvim_sidebar_win = api.nvim_get_current_win()
+      vim.w.netrw_editor_win = origin
+    else
+      vim.t.nvim_sidebar_win = nil
+    end
+  end, { desc = "Toggle folder explorer" })
+
+  function _G.nvim_netrw_target(islocal, entry)
+    local target = vim.w.netrw_editor_win
+    if vim.t.nvim_sidebar_win ~= api.nvim_get_current_win() or vim.t.netrw_lexbufnr ~= api.nvim_get_current_buf()
+      or entry == "" or entry:sub(-1) == "/" then
+      return -1
+    end
+    if islocal == 1 then
+      local path = netrw("ComposePath", vim.b.netrw_curdir, entry)
+      if vim.fn.isdirectory(netrw("NetrwFile", path)) == 1 then
+        return -1
+      end
+    end
+
+    local tab = api.nvim_get_current_tabpage()
+    if not target or not is_editor(target, tab) then
+      target = nil
+      for _, win in ipairs(api.nvim_tabpage_list_wins(tab)) do
+        if is_editor(win, tab) then
+          target = win
+          break
+        end
+      end
+      if not target then
+        local sidebar = api.nvim_get_current_win()
+        vim.cmd("rightbelow vnew")
+        target = api.nvim_get_current_win()
+        vim.wo[target].winfixwidth = false
+        api.nvim_set_current_win(sidebar)
+      end
+      vim.w.netrw_editor_win = target
+    end
+    return vim.fn.win_id2win(target)
+  end
+
+  -- Netrw reapplies user mappings as it browses. Set the target only for this Enter.
+  vim.cmd([[
+    function! NvimNetrwEnter(islocal) abort
+      let entry = netrw#Call('NetrwGetWord')
+      let previous = g:netrw_chgwin
+      let split = g:netrw_browse_split
+      try
+        let g:netrw_chgwin = luaeval('_G.nvim_netrw_target(_A[1], _A[2])', [a:islocal, entry])
+        let g:netrw_browse_split = 0
+        let path = netrw#Call('NetrwBrowseChgDir', a:islocal, entry)
+        if a:islocal
+          call netrw#LocalBrowseCheck(path)
+        else
+          call netrw#Call('NetrwBrowse', a:islocal, path)
+        endif
+      finally
+        let g:netrw_chgwin = previous
+        let g:netrw_browse_split = split
+      endtry
+      return ''
+    endfunction
+  ]])
+  vim.g.Netrw_UserMaps = vim.list_extend(vim.g.Netrw_UserMaps or {}, { { "<CR>", "NvimNetrwEnter" } })
+end
+
+
+
+
+vim.keymap.set({'n', 't'}, '<F4>', function()
+  if vim.bo.buftype == 'terminal' then
+    vim.cmd('close')
+  else
+    vim.cmd('botright 12split | terminal')
+    vim.cmd('startinsert') 
+  end
+end, { desc = "Toggle bottom console" })
+
+vim.api.nvim_create_autocmd("TermOpen", {
+  group = vim.api.nvim_create_augroup("custom-term-open", { clear = true }),
+  callback = function()
+    vim.opt_local.number = false
+    vim.opt_local.relativenumber = false
+  end,
+})
+
+vim.keymap.set('t', '<Esc>', [[<C-\><C-n>]], { desc = "Salir del modo terminal" })
+
+
+vim.g.mapleader = " "
+
+local function shorten_statusline_label(label, width)
+  if width <= 0 then
+    return ""
+  end
+  if vim.fn.strdisplaywidth(label) <= width then
+    return label
+  end
+
+  local prefix = width > 4 and (label:find("/", 1, true) and ".../" or "...") or ""
+  local remaining = width - #prefix
+  for slash in label:gmatch("()/") do
+    local suffix = label:sub(slash + 1)
+    if vim.fn.strdisplaywidth(suffix) <= remaining then
+      return prefix .. suffix
+    end
+  end
+  local basename = label:match("([^/]+)/?$")
+  if basename and vim.fn.strdisplaywidth(basename) <= width then
+    return basename
+  end
+
+  local suffix = ""
+  for start = vim.fn.strchars(label) - 1, 0, -1 do
+    local candidate = vim.fn.strcharpart(label, start)
+    if vim.fn.strdisplaywidth(candidate) > remaining then
+      break
+    end
+    suffix = candidate
+  end
+  return prefix .. suffix
+end
+
+local git_diff_stats = {}
+local git_diff_jobs = {}
+
+local function statusline_git_counts(added, removed)
+  local counts, format = {}, {}
+  if added > 0 then
+    counts[#counts + 1] = "+" .. added
+    format[#format + 1] = "%#StatuslineGitAdded#" .. counts[#counts] .. "%*"
+  end
+  if removed > 0 then
+    counts[#counts + 1] = "-" .. removed
+    format[#format + 1] = "%#StatuslineGitRemoved#" .. counts[#counts] .. "%*"
+  end
+  if #counts == 0 then
+    return "", 0
+  end
+  return "  " .. table.concat(format, " "), 2 + #table.concat(counts, " ")
+end
+
+-- A private index lets Git count new files without staging anything in the repository.
+local git_diff_command = [[
+set -eu
+export LC_ALL=C GIT_OPTIONAL_LOCKS=0
+base=$(git rev-parse --verify -q HEAD) || base=$(git hash-object -t tree --stdin </dev/null)
+if [ -n "$(git ls-files --others --exclude-standard | head -n 1)" ]; then
+  index=$(git rev-parse --path-format=absolute --git-path index)
+  objects=$(git rev-parse --path-format=absolute --git-path objects)
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+
+  if [ -f "$index" ]; then
+    cp -- "$index" "$scratch/index"
+  fi
+  mkdir -p -- "$scratch/objects/info"
+  printf '%s\n' "$objects" > "$scratch/objects/info/alternates"
+  export GIT_INDEX_FILE="$scratch/index" GIT_OBJECT_DIRECTORY="$scratch/objects"
+  git -c core.splitIndex=false -c core.fsmonitor=false add --intent-to-add --all -- .
+fi
+git ls-tree -r -d --name-only -z "$base"
+printf '\000'
+git diff --raw --numstat -z --no-ext-diff --no-textconv "$base" --
+]]
+
+local function netrw_directory(buf)
+  return vim.bo[buf].filetype == "netrw" and vim.b[buf].netrw_curdir or nil
+end
+
+local git_directories = {}
+local git_branches = {}
+local git_repository_command = [[
+git rev-parse --show-toplevel || exit "$?"
+git symbolic-ref --quiet HEAD || printf '\n'
+]]
+
+local function git_directory(buf)
+  if not vim.api.nvim_buf_is_valid(buf) or vim.bo[buf].buftype ~= "" and vim.bo[buf].filetype ~= "netrw" then
+    return nil
+  end
+  local directory = netrw_directory(buf)
+  if directory then
+    if not directory:find("://", 1, true) then
+      directory = directory:gsub("/+$", "")
+      return directory ~= "" and directory or "/"
+    end
+    return nil
+  end
+  local filename = vim.api.nvim_buf_get_name(buf)
+  if filename ~= "" and not filename:find("://", 1, true) then
+    return vim.fs.dirname(filename)
+  end
+end
+
+local function statusline_worktree(buf)
+  local repository = git_directories[git_directory(buf)]
+  return repository and repository.worktree or ""
+end
+
+-- Keep subprocesses outside the statusline and share a lookup among its consumers.
+local function resolve_git_repository(directory, refresh, callback)
+  if not directory then
+    callback("")
+    return
+  end
+  local repository = git_directories[directory]
+  if not repository then
+    repository = {}
+    git_directories[directory] = repository
+  end
+  if repository.waiting then
+    table.insert(repository.waiting, callback)
+    return
+  end
+  if repository.worktree ~= nil and not refresh then
+    callback(repository.worktree)
+    return
+  end
+
+  repository.waiting = { callback }
+  local function complete(worktree, branch)
+    local waiting = repository.waiting
+    repository.worktree, repository.waiting = worktree, nil
+    if worktree ~= "" then
+      git_branches[worktree] = branch
+    end
+    for _, notify in ipairs(waiting) do
+      notify(worktree)
+    end
+    vim.cmd("redrawstatus")
+  end
+
+  -- A new file can be in a directory that has yet to be created.
+  local workdir = directory
+  while workdir and vim.fn.isdirectory(workdir) == 0 do
+    local parent = vim.fs.dirname(workdir)
+    workdir = parent ~= workdir and parent or nil
+  end
+  if not workdir or vim.fn.executable("git") ~= 1 then
+    complete("", "")
+    return
+  end
+  local job = vim.fn.jobstart({ "sh", "-c", git_repository_command }, {
+    cwd = workdir,
+    stdout_buffered = true,
+    on_stdout = function(_, output)
+      local worktree, branch = table.concat(output, "\n"):match("^(.*)\n([^\n]*)\n$")
+      complete(worktree or "", branch and branch:match("^refs/heads/(.+)$") or "")
+    end,
+  })
+  if job <= 0 then
+    complete("", "")
+  end
+end
+
+local netrw_git_marks = vim.api.nvim_create_namespace("NetrwGitDiff")
+local netrw_git_labels = { N = "NetrwGitNew", M = "NetrwGitModified", D = "NetrwGitDeleted" }
+local netrw_git_columns = {}
+local netrw_git_statuscolumn = "%{%v:lua.nvim_netrw_git_column()%}"
+local netrw_git_field_groups = { "NetrwGitAdded", "NetrwGitRemoved", "NetrwGitFolder" }
+
+function _G.nvim_netrw_git_column()
+  local column = netrw_git_columns[vim.api.nvim_get_current_buf()]
+  if column then
+    return (vim.v.virtnum == 0 and column.rows[vim.v.lnum]) or column.blank
+  end
+  return ""
+end
+
+local function clear_netrw_git_column(win)
+  if win and vim.wo[win].statuscolumn == netrw_git_statuscolumn then
+    vim.wo[win].statuscolumn = ""
+  end
+end
+
+local function measure_netrw_git_fields(entries, compact)
+  local widths = { 0, 0, 0 }
+  for _, entry in ipairs(entries) do
+    local info = entry.info
+    local folder = ""
+    if info.changed then
+      folder = info.changed .. (compact and "f" or (info.changed == 1 and " file" or " files"))
+    end
+    entry.fields = {
+      info.added > 0 and ("+" .. info.added) or "",
+      info.removed > 0 and ("-" .. info.removed) or "",
+      folder,
+    }
+    for i, field in ipairs(entry.fields) do
+      if field ~= "" then
+        widths[i] = math.max(widths[i], #field + 1)
+      end
+    end
+  end
+  return widths, widths[1] + widths[2] + widths[3]
+end
+
+local function netrw_git_column_format(chunks)
+  local formatted = {}
+  for i, chunk in ipairs(chunks) do
+    formatted[i] = chunk[2] and ("%#" .. chunk[2] .. "#" .. chunk[1] .. "%*") or chunk[1]
+  end
+  return table.concat(formatted)
+end
+
+local function render_netrw_git(buf, worktree)
+  vim.api.nvim_buf_clear_namespace(buf, netrw_git_marks, 0, -1)
+  netrw_git_columns[buf] = nil
+  local stats = git_diff_stats[worktree]
+  local directory = netrw_directory(buf)
+  local win = vim.fn.win_findbuf(buf)[1]
+  if not (stats and directory and win) then
+    clear_netrw_git_column(win)
+    return
+  end
+  local style = vim.w[win].netrw_liststyle or vim.g.netrw_liststyle or 0
+  if style ~= 0 and style ~= 3 then
+    clear_netrw_git_column(win)
+    return
+  end
+
+  local first = math.max(0, (vim.w[win].netrw_bannercnt or 1) - 1)
+  local tree = style == 3
+  local root = (tree and (vim.w[win].netrw_treetop or directory) or directory):gsub("/+$", "")
+  local open = tree and (vim.w[win].netrw_treedict or {}) or {}
+  local parents = { [0] = root }
+  local entries = {}
+  local function add_deleted(folder, row, indent)
+    for _, file in ipairs(stats.deleted[folder] or {}) do
+      entries[#entries + 1] = { row = row, name = indent .. vim.fn.strtrans(file.name), info = file }
+    end
+  end
+
+  for row, line in ipairs(vim.api.nvim_buf_get_lines(buf, first, -1, false)) do
+    local name = line:gsub("\t -->.*$", "")
+    local depth, indent = 0, ""
+    if tree then
+      while name:sub(1, 2) == "| " or name:sub(1, 4) == "│ " do
+        local length = name:sub(1, 2) == "| " and 2 or 4
+        indent, name = indent .. name:sub(1, length), name:sub(length + 1)
+        depth = depth + 1
+      end
+    end
+    local parent = parents[depth]
+    if parent and name ~= "./" and name ~= "../" then
+      local line_number = first + row - 1
+      local path = parent .. "/" .. name
+      local info
+      if name:sub(-1) == "/" then
+        local folder = tree and depth == 0 and root or path:sub(1, -2)
+        parents[depth + 1] = folder
+        info = stats.folders[folder]
+        if tree and (depth == 0 or open[folder] or open[folder .. "/"]) then
+          add_deleted(folder, line_number, indent .. (indent:sub(-2) == "| " and "| " or "│ "))
+        end
+      else
+        info = stats.files[path]
+        if not info and path:match("[*@]$") then
+          local unmarked = stats.files[path:sub(1, -2)]
+          if unmarked and not vim.loop.fs_lstat(path) then
+            info = unmarked
+          end
+        end
+      end
+      if info and info.kind ~= "D" then
+        entries[#entries + 1] = { row = line_number, info = info }
+      end
+    end
+  end
+  if not tree then
+    add_deleted(root, vim.api.nvim_buf_line_count(buf) - 1, "")
+  end
+
+  if #entries == 0 then
+    clear_netrw_git_column(win)
+    return
+  end
+
+  local win_width = vim.api.nvim_win_get_width(win)
+  -- Neovim 0.9 truncates status columns past 20 cells.
+  local column_limit = math.min(20, math.floor(win_width * 0.65))
+  local left, right = "│ ", " │ "
+  local widths, field_width = measure_netrw_git_fields(entries, false)
+  if 6 + field_width > column_limit then
+    right = "│ "
+  end
+  if 5 + field_width > column_limit then
+    left, right = "│", "│ "
+    widths, field_width = measure_netrw_git_fields(entries, true)
+    if 4 + field_width > math.min(20, win_width - 5) then
+      widths, field_width = { 0, 0, 0 }, 0
+    end
+  end
+  local column = { rows = {}, blank = netrw_git_column_format({
+    { left, "NetrwGitBorder" }, { string.rep(" ", field_width + 1) }, { right, "NetrwGitBorder" },
+  }) }
+  local deleted_rows = {}
+  for _, entry in ipairs(entries) do
+    local info = entry.info
+    local chunks = { { left, "NetrwGitBorder" }, { info.kind or " ", netrw_git_labels[info.kind] } }
+    for i, width in ipairs(widths) do
+      if width > 0 then
+        local field = entry.fields[i]
+        chunks[#chunks + 1] = { string.rep(" ", width - #field) .. field, netrw_git_field_groups[i] }
+      end
+    end
+    chunks[#chunks + 1] = { right, "NetrwGitBorder" }
+    if entry.name then
+      chunks[#chunks + 1] = { entry.name, "NetrwGitDeletedName" }
+      deleted_rows[entry.row] = deleted_rows[entry.row] or {}
+      table.insert(deleted_rows[entry.row], chunks)
+    else
+      column.rows[entry.row + 1] = netrw_git_column_format(chunks)
+    end
+  end
+  netrw_git_columns[buf] = column
+  vim.wo[win].statuscolumn = netrw_git_statuscolumn
+  for row, virtual_lines in pairs(deleted_rows) do
+    vim.api.nvim_buf_set_extmark(buf, netrw_git_marks, row, 0, {
+      virt_lines = virtual_lines,
+      virt_lines_leftcol = true,
+    })
+  end
+end
+
+local function parse_git_diff(output, worktree)
+  -- Job callbacks encode NUL bytes within each line as newlines.
+  local bytes = table.concat(vim.tbl_map(function(line)
+    return line:gsub("\n", "\0")
+  end, output), "\n")
+  local records = bytes:gmatch("([^%z]*)%z")
+  local prefix = worktree:gsub("/+$", "") .. "/"
+  local tracked_folders = { [prefix:sub(1, -2)] = true }
+  for path in records do
+    if path == "" then
+      break
+    end
+    tracked_folders[prefix .. path] = true
+  end
+
+  local files, added, removed = {}, 0, 0
+  for record in records do
+    if record:sub(1, 1) == ":" then
+      local status = record:match(" ([A-Z])%d*$")
+      local path = records()
+      if status == "R" or status == "C" then
+        path = records()
+      end
+      if status and path then
+        local kind = (status == "A" or status == "C") and "N" or (status == "D" and "D" or "M")
+        files[prefix .. path] = { kind = kind, added = 0, removed = 0 }
+      end
+    else
+      local insertions, deletions, path = record:match("^([%d%-]+)\t([%d%-]+)\t(.*)$")
+      if path == "" then
+        records()
+        path = records()
+      end
+      local file = path and files[prefix .. path]
+      if file then
+        file.added, file.removed = tonumber(insertions) or 0, tonumber(deletions) or 0
+        added, removed = added + file.added, removed + file.removed
+      end
+    end
+  end
+  return files, added, removed, tracked_folders
+end
+
+local function netrw_folder_stats(files, worktree, tracked_folders)
+  local folders, deleted = {}, {}
+  local root = worktree:gsub("/+$", "")
+  local existing_folders = { [root] = true }
+  local deleted_folders = {}
+  local function folder_exists(path)
+    if existing_folders[path] == nil then
+      local stat = vim.loop.fs_lstat(path)
+      existing_folders[path] = stat ~= nil and stat.type == "directory"
+    end
+    return existing_folders[path]
+  end
+
+  for path, file in pairs(files) do
+    local parent, name = path:match("^(.*)/([^/]+)$")
+    if file.kind == "D" then
+      local visible_parent, missing = parent, nil
+      while not folder_exists(visible_parent) do
+        missing = visible_parent
+        visible_parent, name = visible_parent:match("^(.*)/([^/]+)$")
+      end
+      deleted[visible_parent] = deleted[visible_parent] or {}
+      if missing then
+        local group = deleted_folders[missing]
+        if not group then
+          group = { name = name .. "/", kind = "D", changed = 0, added = 0, removed = 0 }
+          deleted_folders[missing] = group
+          table.insert(deleted[visible_parent], group)
+        end
+        group.changed = group.changed + 1
+        group.added = group.added + file.added
+        group.removed = group.removed + file.removed
+      else
+        table.insert(deleted[parent], { name = name, kind = file.kind, added = file.added, removed = file.removed })
+      end
+    end
+    while parent and #parent >= #root do
+      local total = folders[parent] or {
+        kind = not tracked_folders[parent] and "N" or nil,
+        changed = 0,
+        added = 0,
+        removed = 0,
+      }
+      total.changed = total.changed + 1
+      total.added = total.added + file.added
+      total.removed = total.removed + file.removed
+      folders[parent] = total
+      parent = parent:match("^(.*)/")
+    end
+  end
+  for _, entries in pairs(deleted) do
+    table.sort(entries, function(a, b) return a.name < b.name end)
+  end
+  return folders, deleted
+end
+
+local function netrw_refresh_new_folders(win, directory, parents)
+  local style = vim.w[win].netrw_liststyle or vim.g.netrw_liststyle or 0
+  local reload = parents[directory:gsub("/+$", "")]
+  if style == 3 and not reload then
+    for folder in pairs(vim.w[win].netrw_treedict or {}) do
+      if parents[folder:gsub("/+$", "")] then
+        reload = true
+        break
+      end
+    end
+  end
+  if reload then
+    vim.api.nvim_win_call(win, function()
+      vim.fn["netrw#Call"]("NetrwRefresh", 1, directory)
+    end)
+  end
+end
+
+local function refresh_worktree_diff(worktree, refresh)
+  if worktree == "" then
+    return
+  end
+  local pending = git_diff_jobs[worktree]
+  if pending then
+    pending.refresh = pending.refresh or refresh
+    return
+  end
+
+  local request = {}
+  git_diff_jobs[worktree] = request
+  local job = vim.fn.jobstart({ "sh", "-c", git_diff_command }, {
+    cwd = worktree,
+    stdout_buffered = true,
+    on_stdout = function(_, output)
+      git_diff_jobs[worktree] = nil
+
+      local files, added, removed, tracked_folders = parse_git_diff(output, worktree)
+      local folders, deleted = netrw_folder_stats(files, worktree, tracked_folders)
+      local previous = git_diff_stats[worktree]
+      local new_folder_parents = {}
+      if previous then
+        for folder, info in pairs(folders) do
+          if info.kind == "N" and not previous.folders[folder] then
+            new_folder_parents[folder:match("^(.*)/")] = true
+          end
+        end
+      end
+      local format, width = statusline_git_counts(added, removed)
+      git_diff_stats[worktree] = {
+        files = files,
+        folders = folders,
+        deleted = deleted,
+        width = width,
+        format = format,
+      }
+      for _, win in ipairs(vim.api.nvim_list_wins()) do
+        local buf = vim.api.nvim_win_get_buf(win)
+        local directory = netrw_directory(buf)
+        if directory and statusline_worktree(buf) == worktree then
+          netrw_refresh_new_folders(win, directory, new_folder_parents)
+          render_netrw_git(vim.api.nvim_win_get_buf(win), worktree)
+        end
+      end
+      vim.cmd("redrawstatus")
+      if request.refresh then
+        refresh_worktree_diff(worktree)
+      end
+    end,
+  })
+  if job <= 0 then
+    git_diff_jobs[worktree] = nil
+  end
+end
+
+local function refresh_git_diff(buf, refresh)
+  local directory = git_directory(buf)
+  resolve_git_repository(directory, refresh, function(worktree)
+    if git_directory(buf) ~= directory then
+      return
+    end
+    if netrw_directory(buf) then
+      render_netrw_git(buf, worktree)
+    end
+    refresh_worktree_diff(worktree, refresh)
+  end)
+end
+
+local statusline_git = vim.api.nvim_create_augroup("StatuslineGit", { clear = true })
+vim.api.nvim_create_autocmd({ "VimEnter", "BufEnter", "BufFilePost", "BufWritePost" }, {
+  group = statusline_git,
+  callback = function(args)
+    refresh_git_diff(args.buf, args.event == "BufWritePost")
+  end,
+})
+local git_refresh_events = { "FocusGained", "ShellCmdPost", "TermClose" }
+vim.api.nvim_create_autocmd(git_refresh_events, {
+  group = statusline_git,
+  callback = function()
+    local seen = {}
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      local buf = vim.api.nvim_win_get_buf(win)
+      if not seen[buf] then
+        seen[buf] = true
+        refresh_git_diff(buf, true)
+      end
+    end
+  end,
+})
+vim.api.nvim_create_autocmd("FileType", {
+  group = statusline_git,
+  pattern = "netrw",
+  callback = function(args)
+    vim.schedule(function()
+      if vim.api.nvim_buf_is_loaded(args.buf) then
+        refresh_git_diff(args.buf)
+      end
+    end)
+  end,
+})
+vim.api.nvim_create_autocmd("WinResized", {
+  group = statusline_git,
+  callback = function()
+    for _, win in ipairs(vim.v.event.windows) do
+      local buf = vim.api.nvim_win_get_buf(win)
+      if netrw_directory(buf) then
+        render_netrw_git(buf, statusline_worktree(buf))
+      end
+    end
+  end,
+})
+vim.api.nvim_create_autocmd("BufWinEnter", {
+  group = statusline_git,
+  callback = function(args)
+    if vim.bo[args.buf].filetype ~= "netrw" then
+      clear_netrw_git_column(vim.api.nvim_get_current_win())
+    end
+  end,
+})
+vim.api.nvim_create_autocmd("BufWipeout", {
+  group = statusline_git,
+  callback = function(args)
+    netrw_git_columns[args.buf] = nil
+  end,
+})
+
+function _G.nvim_statusline_left()
+  local buf = vim.api.nvim_get_current_buf()
+  local filename = vim.fn.expand("%")
+  if filename == "" then
+    filename = "[No Name]"
+  end
+
+  local worktree = statusline_worktree(buf)
+  local branch = git_branches[worktree] or ""
+  local stats = git_diff_stats[worktree]
+  local file = stats and vim.bo.buftype == "" and vim.bo.filetype ~= "netrw"
+    and stats.files[vim.api.nvim_buf_get_name(buf)]
+  local file_counts, file_width = "", 0
+  if file then
+    file_counts, file_width = statusline_git_counts(file.added, file.removed)
+  end
+
+  local display_width = vim.fn.strdisplaywidth
+  local width = vim.o.laststatus == 3 and vim.o.columns or vim.api.nvim_win_get_width(0)
+  local flags = vim.api.nvim_eval_statusline("%h%m%r", {}).width
+  local available = width - vim.api.nvim_eval_statusline("%l:%c %P", {}).width - 1
+  if file_width > available then
+    if file_width > 0 and file_width - 2 <= available then
+      file_counts, file_width = file_counts:sub(3), file_width - 2
+    else
+      file_counts, file_width = "", 0
+    end
+  end
+  available = available - file_width
+
+  local branch_segment = ""
+  local separator = branch ~= "" and "   ↳ " or ""
+  local repo_counts, repo_width = stats and stats.format or "", stats and stats.width or 0
+  local minimum_label_width = branch ~= "" and 2 or 1
+  if available < repo_width + display_width(separator) + minimum_label_width then
+    separator = branch ~= "" and " ↳ " or ""
+  end
+  local separator_width = display_width(separator)
+  if repo_width > 0 and available < repo_width + separator_width + minimum_label_width then
+    repo_counts, repo_width = repo_counts:sub(2), repo_width - 1
+  end
+  local branch_budget = repo_width + separator_width + minimum_label_width
+  if repo_width > 0 and available == branch_budget - 1 and file_counts:sub(1, 2) == "  " then
+    file_counts, available = file_counts:sub(2), available + 1
+  end
+  local show_branch = available >= branch_budget
+  if flags > 0 and available - flags - 1 >= (show_branch and branch_budget or 1) then
+    available = available - flags - 1
+  else
+    flags = 0
+  end
+  if show_branch then
+    available = available - repo_width - separator_width
+    if branch ~= "" then
+      local basename = filename:match("([^/]+)/?$") or filename
+      local filename_share = math.min(available - 1, display_width(filename),
+        math.max(display_width(basename), math.floor(available * 2 / 3)))
+      local label = shorten_statusline_label(branch, available - filename_share)
+      branch_segment = separator .. label:gsub("%%", "%%%%")
+      available = available - display_width(label)
+    end
+    branch_segment = branch_segment .. repo_counts
+  end
+
+  return "%<" .. shorten_statusline_label(filename, available):gsub("%%", "%%%%")
+    .. (flags > 0 and " %h%m%r" or "") .. file_counts .. branch_segment
+end
+
+vim.opt.laststatus = 3
+vim.opt.statusline = "%{%v:lua.nvim_statusline_left()%}%=%l:%c %P"
+
+local git_baseline_command = [[
+missing_file() {
+  [ "$2" = gutter ] || return 0
+  if git check-ignore -q -- "$1"; then return 5; fi
+  if git --literal-pathspecs ls-files --error-unmatch -- "$1" >/dev/null 2>&1; then return 0; fi
+  return 4
+}
+head=$(git rev-parse --verify -q HEAD) || {
+  result=$?
+  if [ "$result" = 1 ]; then missing_file "$@"; exit "$?"; fi
+  exit "$result"
+}
+entry=$(git --literal-pathspecs ls-tree --full-tree --format='%(objectmode) %(objectname)' "$head" -- "$1") || exit "$?"
+case "$entry" in
+  '') missing_file "$@" ;;
+  100644\ *|100755\ *) set -- $entry; exec git cat-file blob "$2" ;;
+  *) exit 3 ;;
+esac
+]]
+
+local function is_git_file(buf)
+  return vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].buftype == "" and vim.bo[buf].filetype ~= "netrw"
+    and vim.api.nvim_buf_get_name(buf) ~= ""
+end
+
+local function read_git_baseline(worktree, path, mode, callback)
+  local code, output
+  local function complete()
+    if code ~= nil and output ~= nil then
+      callback(code, output)
+    end
+  end
+  local job = vim.fn.jobstart({ "sh", "-c", git_baseline_command, "nvim-git-baseline", path, mode }, {
+    cwd = worktree,
+    stdout_buffered = true,
+    on_stdout = function(_, lines)
+      output = table.concat(vim.tbl_map(function(line)
+        return line:gsub("\n", "\0")
+      end, lines), "\n")
+      complete()
+    end,
+    on_exit = function(_, status)
+      code = status
+      complete()
+    end,
+  })
+  if job > 0 then
+    return job
+  end
+  callback(job, "")
+end
+
+local function git_buffer_diff(buf, before)
+  local options = vim.bo[buf]
+  local encoding = options.fileencoding
+  if encoding ~= "" and encoding ~= "utf-8" and before ~= "" then
+    local ok, converted = pcall(vim.fn.iconv, before, encoding, "utf-8")
+    if ok and converted ~= "" then
+      before = converted
+    end
+  end
+  before = before:gsub("^\239\187\191", ""):gsub("\r\n", "\n")
+  if options.fileformat == "mac" then
+    before = before:gsub("\r", "\n")
+  end
+  if options.binary or before:find("\0", 1, true) then
+    return nil
+  end
+
+  local current = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  for _, line in ipairs(current) do
+    if line:find("[%z\n]") then
+      return nil
+    end
+  end
+  local after = table.concat(current, "\n")
+  if options.endofline and vim.api.nvim_buf_get_offset(buf, #current) >= 0 then
+    after = after .. "\n"
+  end
+  local hunks = vim.diff(before, after, { result_type = "indices", algorithm = "histogram" })
+  return hunks, before, after, current
+end
+
+local function stop_git_timer(state)
+  if state.timer and not state.timer:is_closing() then
+    state.timer:stop()
+    state.timer:close()
+  end
+  state.timer = nil
+end
+
+-- Git change signs for ordinary file buffers.
+do
+  local api = vim.api
+  local namespace = api.nvim_create_namespace("GitGutter")
+  local buffers = {}
+  local generation = 0
+
+  local function render_signs(buf, state)
+    api.nvim_buf_clear_namespace(buf, namespace, 0, -1)
+    if state.baseline == nil then
+      return
+    end
+    local hunks = git_buffer_diff(buf, state.baseline)
+    local function sign(row, symbol, highlight)
+      api.nvim_buf_set_extmark(buf, namespace, row - 1, 0, {
+        sign_text = symbol,
+        sign_hl_group = highlight,
+        priority = 6,
+      })
+    end
+    for _, hunk in ipairs(hunks or {}) do
+      local _, old_count, start, count = unpack(hunk)
+      if count == 0 then
+        sign(math.max(start, 1), start == 0 and "▔" or "▁", "GitGutterDelete")
+      else
+        local highlight = old_count == 0 and "GitGutterAdd" or "GitGutterChange"
+        for row = start, start + count - 1 do
+          local symbol = state.untracked and "┆" or "┃"
+          if row == start + count - 1 and old_count > count then
+            symbol = "~"
+          end
+          sign(row, symbol, highlight)
+        end
+      end
+    end
+  end
+
+  local function forget_buffer(buf)
+    local state = buffers[buf]
+    if state then
+      buffers[buf] = nil
+      stop_git_timer(state)
+      if state.job then
+        vim.fn.jobstop(state.job)
+      end
+    end
+  end
+
+  local function load_signs(buf, refresh)
+    if not is_git_file(buf) then
+      return
+    end
+    local filename = api.nvim_buf_get_name(buf)
+    local previous = buffers[buf]
+    if previous and previous.filename == filename and previous.generation == generation and not refresh then
+      return
+    end
+    forget_buffer(buf)
+    if previous and previous.filename ~= filename then
+      api.nvim_buf_clear_namespace(buf, namespace, 0, -1)
+    end
+
+    local state = { filename = filename, generation = generation }
+    buffers[buf] = state
+    resolve_git_repository(git_directory(buf), refresh, function(worktree)
+      if buffers[buf] ~= state or not is_git_file(buf) then
+        return
+      end
+      local root = worktree:gsub("/+$", "") .. "/"
+      local stat = vim.loop.fs_lstat(filename)
+      if worktree == "" or not vim.startswith(filename, root) or (stat and stat.type ~= "file") then
+        render_signs(buf, state)
+        return
+      end
+      state.job = read_git_baseline(worktree, filename:sub(#root + 1), "gutter", function(code, output)
+        if buffers[buf] == state and is_git_file(buf) then
+          state.job = nil
+          state.untracked = code == 4
+          state.baseline = (code == 0 or state.untracked) and output or nil
+          render_signs(buf, state)
+        end
+      end)
+    end)
+  end
+
+  local group = api.nvim_create_augroup("GitGutter", { clear = true })
+  api.nvim_create_autocmd({ "BufReadPost", "BufNewFile", "BufEnter", "BufFilePost" }, {
+    group = group,
+    callback = function(args)
+      load_signs(args.buf)
+    end,
+  })
+  api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "TextChangedP", "BufWritePost" }, {
+    group = group,
+    callback = function(args)
+      local state = buffers[args.buf]
+      if not state or state.baseline == nil then
+        if args.event == "BufWritePost" then
+          load_signs(args.buf, true)
+        end
+        return
+      end
+      stop_git_timer(state)
+      state.timer = vim.defer_fn(function()
+        state.timer = nil
+        if buffers[args.buf] == state and is_git_file(args.buf) then
+          render_signs(args.buf, state)
+        end
+      end, 100)
+    end,
+  })
+  api.nvim_create_autocmd(git_refresh_events, {
+    group = group,
+    callback = function()
+      generation = generation + 1
+      for _, win in ipairs(api.nvim_list_wins()) do
+        local buf = api.nvim_win_get_buf(win)
+        if not buffers[buf] or buffers[buf].generation ~= generation then
+          load_signs(buf, true)
+        end
+      end
+    end,
+  })
+  api.nvim_create_autocmd("BufUnload", {
+    group = group,
+    callback = function(args)
+      forget_buffer(args.buf)
+    end,
+  })
+end
+
+-- Live Git diff for the active file.
+do
+  local api = vim.api
+  local previews = {}
+  local marks = api.nvim_create_namespace("GitDiffPreview")
+  local padding_marks = api.nvim_create_namespace("GitDiffPreviewPadding")
+  local applied_padding = {}
+  local function update_source_decorations(buf)
+    if not buf or not api.nvim_buf_is_loaded(buf) then
+      return
+    end
+    local windows = vim.fn.win_findbuf(buf)
+    local padding, highlights, width
+    -- These marks are buffer-local in Neovim 0.9. Keep them out of other views of the file.
+    if #windows == 1 then
+      for _, view in pairs(previews) do
+        if view.source == buf and view.source_win == windows[1] then
+          padding = view.virtual
+          highlights = view.highlights
+          width = api.nvim_win_get_width(view.source_win)
+          break
+        end
+      end
+    end
+    local applied = applied_padding[buf]
+    if (not applied and not padding) or (applied and applied.padding == padding and applied.width == width) then
+      return
+    end
+    applied_padding[buf] = padding and { padding = padding, width = width } or nil
+    api.nvim_buf_clear_namespace(buf, padding_marks, 0, -1)
+    if not padding then
+      return
+    end
+
+    -- Virtual text starts after the gutter and clips at the window edge.
+    local deletion_gap = { { string.rep(" ", width), "GitPreviewSourceRemoved" } }
+    for _, block in ipairs(padding) do
+      local blank = {}
+      for i, line in ipairs(block.lines) do
+        blank[i] = line[1][2] == "GitPreviewRemoved" and deletion_gap or { { "" } }
+      end
+      api.nvim_buf_set_extmark(buf, padding_marks, block.row, 0, {
+        virt_lines = blank,
+        virt_lines_above = block.above,
+        strict = false,
+      })
+    end
+    for row, group in pairs(highlights or {}) do
+      if group == "GitPreviewAdded" then
+        api.nvim_buf_set_extmark(buf, padding_marks, row - 1, 0, {
+          line_hl_group = "GitPreviewSourceAdded",
+          strict = false,
+        })
+      end
+    end
+  end
+
+  local function sync_preview_scroll(view)
+    local source_win = view.source_win
+    if not view.virtual or not source_win or not api.nvim_win_is_valid(source_win)
+      or api.nvim_win_get_buf(source_win) ~= view.source then
+      return
+    end
+    local source = api.nvim_win_call(source_win, vim.fn.winsaveview)
+    api.nvim_win_call(view.win, function()
+      local preview = vim.fn.winsaveview()
+      if preview.topline ~= source.topline or preview.topfill ~= source.topfill or preview.lnum ~= source.lnum then
+        vim.fn.winrestview({ topline = source.topline, topfill = source.topfill, lnum = source.lnum })
+      end
+    end)
+  end
+
+  local function set_preview(view, lines, highlights, virtual)
+    local cursor = api.nvim_win_get_cursor(view.win)
+    vim.bo[view.buf].modifiable = true
+    api.nvim_buf_set_lines(view.buf, 0, -1, false, lines)
+    vim.bo[view.buf].modifiable = false
+    vim.bo[view.buf].modified = false
+    api.nvim_buf_clear_namespace(view.buf, marks, 0, -1)
+    for row, group in pairs(highlights or {}) do
+      api.nvim_buf_set_extmark(view.buf, marks, row - 1, 0, { line_hl_group = group })
+    end
+    for _, block in ipairs(virtual or {}) do
+      api.nvim_buf_set_extmark(view.buf, marks, block.row, 0, {
+        virt_lines = block.lines,
+        virt_lines_above = block.above,
+      })
+    end
+    api.nvim_win_set_cursor(view.win, { math.min(cursor[1], #lines), cursor[2] })
+    view.virtual, view.highlights = virtual, highlights
+    update_source_decorations(view.source)
+    sync_preview_scroll(view)
+  end
+
+  local function render_preview(view)
+    if previews[view.tab] ~= view or not view.source or not api.nvim_buf_is_loaded(view.source) then
+      return
+    end
+    if view.message then
+      set_preview(view, { view.message })
+      return
+    end
+    if view.baseline == nil then
+      return
+    end
+
+    local hunks, before, after, current = git_buffer_diff(view.source, view.baseline)
+    if not hunks then
+      set_preview(view, { "No text diff for binary files." })
+      return
+    end
+    if #hunks == 0 then
+      set_preview(view, { "No changes." })
+      return
+    end
+
+    local previous = vim.split(before:gsub("\n$", ""), "\n", { plain = true })
+    local lines, highlights, virtual = {}, {}, {}
+    for i = 1, #current do
+      lines[i] = ""
+    end
+    for _, hunk in ipairs(hunks) do
+      local old_start, old_count, new_start, new_count = unpack(hunk)
+      if old_count > 0 then
+        -- For a pure deletion, Git gives the number of the preceding new line.
+        local anchor = new_count == 0 and new_start or new_start - 1
+        local block = { row = math.min(anchor, #current - 1), above = anchor < #current, lines = {} }
+        for i = old_start, old_start + old_count - 1 do
+          block.lines[#block.lines + 1] = { { "- " .. previous[i], "GitPreviewRemoved" } }
+          if i == #previous and before:sub(-1) ~= "\n" then
+            block.lines[#block.lines + 1] = { { "\\ No newline at end of file", "Comment" } }
+          end
+        end
+        virtual[#virtual + 1] = block
+      end
+      for i = new_start, new_start + new_count - 1 do
+        lines[i], highlights[i] = "+ " .. current[i], "GitPreviewAdded"
+        if i == #current and after:sub(-1) ~= "\n" then
+          virtual[#virtual + 1] = { row = i - 1, above = false, lines = {
+            { { "\\ No newline at end of file", "Comment" } },
+          } }
+        end
+      end
+    end
+    set_preview(view, lines, highlights, virtual)
+  end
+
+  local function stop_preview_job(view)
+    view.request = nil
+    if view.job then
+      vim.fn.jobstop(view.job)
+      view.job = nil
+    end
+  end
+
+  local function read_preview_baseline(view, worktree)
+    local filename = view.filename
+    local root = worktree:gsub("/+$", "") .. "/"
+    local stat = vim.loop.fs_lstat(filename)
+    if worktree == "" or not vim.startswith(filename, root) then
+      view.message = "No Git repository for this file."
+    elseif stat and stat.type ~= "file" then
+      view.message = "No text diff for this file."
+    else
+      view.message = nil
+    end
+    if view.message then
+      view.baseline = nil
+      render_preview(view)
+      return
+    end
+    if view.baseline == nil then
+      set_preview(view, { "Loading diff…" })
+    end
+
+    local request = {}
+    view.request = request
+    view.job = read_git_baseline(worktree, filename:sub(#root + 1), "preview", function(code, output)
+      if view.request ~= request then
+        return
+      end
+      view.job, view.request = nil, nil
+      if code == 0 then
+        view.baseline = output
+      else
+        view.baseline = nil
+        view.message = code == 3 and "No text diff for this file." or "Could not read the Git baseline."
+      end
+      render_preview(view)
+    end)
+  end
+
+  local function load_preview_baseline(view, refresh)
+    stop_preview_job(view)
+    local request = {}
+    view.request = request
+    local directory = git_directory(view.source)
+    resolve_git_repository(directory, refresh, function(worktree)
+      if view.request == request then
+        view.request = nil
+        read_preview_baseline(view, worktree)
+      end
+    end)
+  end
+
+  local function follow_preview_source()
+    local view = previews[api.nvim_get_current_tabpage()]
+    local win, buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
+    if not view or win == view.win or not is_git_file(buf) then
+      return
+    end
+    view.source_win = win
+    local filename = api.nvim_buf_get_name(buf)
+    if view.source ~= buf or view.filename ~= filename then
+      stop_git_timer(view)
+      local old_source = view.source
+      view.source, view.filename, view.baseline = buf, filename, nil
+      view.virtual, view.highlights = nil, nil
+      update_source_decorations(old_source)
+      load_preview_baseline(view)
+    else
+      update_source_decorations(buf)
+      sync_preview_scroll(view)
+    end
+  end
+
+  local function forget_preview(view)
+    previews[view.tab] = nil
+    update_source_decorations(view.source)
+    stop_git_timer(view)
+    stop_preview_job(view)
+  end
+
+  local function toggle_preview()
+    local tab, win = api.nvim_get_current_tabpage(), api.nvim_get_current_win()
+    local view = previews[tab]
+    if view then
+      if #api.nvim_tabpage_list_wins(tab) == 1 then
+        local buf = view.source
+        api.nvim_win_set_buf(view.win, buf and api.nvim_buf_is_valid(buf) and buf or api.nvim_create_buf(true, false))
+      else
+        if win == view.win and view.source_win and api.nvim_win_is_valid(view.source_win) then
+          api.nvim_set_current_win(view.source_win)
+        end
+        api.nvim_win_close(view.win, true)
+      end
+      return
+    end
+
+    local width = math.max(1, math.floor(api.nvim_win_get_width(win) * 0.4))
+    vim.cmd("rightbelow " .. width .. "vsplit")
+    local preview_win = api.nvim_get_current_win()
+    local buf = api.nvim_create_buf(false, true)
+    vim.bo[buf].bufhidden = "wipe"
+    vim.bo[buf].modifiable = false
+    vim.bo[buf].swapfile = false
+    api.nvim_win_set_buf(preview_win, buf)
+    local opts = vim.wo[preview_win]
+    local original_winfixwidth = opts.winfixwidth
+    opts.number, opts.relativenumber, opts.wrap = false, false, false
+    opts.signcolumn, opts.foldcolumn, opts.statuscolumn = "no", "0", ""
+    opts.cursorline, opts.cursorcolumn, opts.winfixwidth = false, false, true
+
+    view = { tab = tab, win = preview_win, buf = buf, original_winfixwidth = original_winfixwidth }
+    previews[tab] = view
+    api.nvim_set_current_win(win)
+    follow_preview_source()
+    if not view.source then
+      for _, candidate in ipairs(api.nvim_tabpage_list_wins(tab)) do
+        if is_git_file(api.nvim_win_get_buf(candidate)) then
+          api.nvim_win_call(candidate, follow_preview_source)
+          break
+        end
+      end
+    end
+    if not view.source then
+      set_preview(view, { "Open a file to preview its diff." })
+    end
+  end
+
+  vim.keymap.set({ "n", "i", "v" }, "<F5>", toggle_preview, { desc = "Toggle live Git diff" })
+
+  local group = api.nvim_create_augroup("GitDiffPreview", { clear = true })
+  api.nvim_create_autocmd({ "BufEnter", "WinEnter", "BufFilePost" }, {
+    group = group,
+    callback = function()
+      vim.schedule(follow_preview_source)
+    end,
+  })
+  api.nvim_create_autocmd({ "BufWinEnter", "BufWinLeave" }, {
+    group = group,
+    callback = function(args)
+      vim.schedule(function()
+        update_source_decorations(args.buf)
+      end)
+    end,
+  })
+  api.nvim_create_autocmd("WinScrolled", {
+    group = group,
+    callback = function()
+      local view = previews[api.nvim_get_current_tabpage()]
+      if view and vim.v.event[tostring(view.source_win)] then
+        sync_preview_scroll(view)
+      end
+    end,
+  })
+  api.nvim_create_autocmd("WinResized", {
+    group = group,
+    callback = function()
+      local view = previews[api.nvim_get_current_tabpage()]
+      if view then
+        update_source_decorations(view.source)
+      end
+    end,
+  })
+  api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "TextChangedP", "BufWritePost" }, {
+    group = group,
+    callback = function(args)
+      for _, view in pairs(previews) do
+        if view.source == args.buf then
+          stop_git_timer(view)
+          local timer
+          timer = vim.defer_fn(function()
+            if view.timer == timer then
+              view.timer = nil
+              render_preview(view)
+            end
+          end, 150)
+          view.timer = timer
+        end
+      end
+    end,
+  })
+  local function refresh_preview_baselines()
+    for _, view in pairs(previews) do
+      if view.source and is_git_file(view.source) then
+        load_preview_baseline(view, true)
+      end
+    end
+  end
+  api.nvim_create_autocmd(git_refresh_events, {
+    group = group,
+    callback = refresh_preview_baselines,
+  })
+  api.nvim_create_autocmd({ "WinClosed", "BufWipeout" }, {
+    group = group,
+    callback = function(args)
+      if args.event == "BufWipeout" then
+        applied_padding[args.buf] = nil
+      end
+      for _, view in pairs(previews) do
+        if (args.event == "WinClosed" and tonumber(args.match) == view.win)
+          or (args.event == "BufWipeout" and args.buf == view.buf) then
+          if args.event == "BufWipeout" and api.nvim_win_is_valid(view.win) then
+            vim.wo[view.win].winfixwidth = view.original_winfixwidth
+          end
+          forget_preview(view)
+          break
+        end
+      end
+    end,
+  })
+end
+
+-- Diff colors: backgrounds sutiles (diff normal y 3-way merge)
+vim.opt.termguicolors = true
+vim.opt.background = "dark"
+
+local function diff_highlights()
+  local set = vim.api.nvim_set_hl
+  local light = vim.o.background == "light"
+  local black = "#000000"
+  local statusline_bg = light and "#e7e9ef" or "#292d36"
+  local added_fg = light and "#216e36" or "#8ac784"
+  local removed_fg = light and "#bd1129" or "#ff5b61"
+  for _, name in ipairs({ "Normal", "NormalNC", "SignColumn" }) do
+    local hl = vim.api.nvim_get_hl(0, { name = name, link = false })
+    hl.bg, hl.reverse = black, nil
+    hl.fg = hl.fg or "#e3e7ed"
+    set(0, name, hl)
+  end
+
+  set(0, "StatusLine",           { bg = statusline_bg, fg = light and "#272d37" or "#e3e7ed" })
+  set(0, "StatuslineGitAdded",    { bg = statusline_bg, fg = added_fg })
+  set(0, "StatuslineGitRemoved",  { bg = statusline_bg, fg = removed_fg })
+  set(0, "NetrwGitAdded",         { fg = added_fg })
+  set(0, "NetrwGitRemoved",       { fg = removed_fg })
+  set(0, "NetrwGitNew",           { fg = light and "#1a5da8" or "#82b5f7", bold = true })
+  set(0, "NetrwGitModified",      { fg = light and "#825600" or "#e1b866", bold = true })
+  set(0, "NetrwGitDeleted",       { fg = removed_fg, bold = true })
+  set(0, "NetrwGitDeletedName",   { link = "Comment" })
+  set(0, "NetrwGitFolder",        { link = "Comment" })
+  set(0, "NetrwGitBorder",        { fg = light and "#929bad" or "#697486" })
+  set(0, "GitGutterAdd",          { fg = added_fg, bg = black })
+  set(0, "GitGutterChange",       { fg = light and "#825600" or "#e1b866", bg = black })
+  set(0, "GitGutterDelete",       { fg = removed_fg, bg = black })
+  set(0, "DiffAdd",    { bg = "#1f3a2a" })
+  set(0, "DiffDelete", { bg = "#3d2327", fg = "#6b4046" })
+  set(0, "GitPreviewAdded",   { bg = light and "#e7f3e8" or "#1f3a2a", fg = added_fg })
+  set(0, "GitPreviewRemoved", { bg = light and "#f9e8ea" or "#3d2327", fg = removed_fg })
+  set(0, "GitPreviewSourceAdded",   { bg = light and "#edf6ee" or "#19261e" })
+  set(0, "GitPreviewSourceRemoved", { bg = light and "#faeeee" or "#2b1d21" })
+  set(0, "DiffChange", { bg = "#25303f" })
+  set(0, "DiffText",   { bg = "#3b5578", bold = true })
+end
+diff_highlights()
+vim.api.nvim_create_autocmd("ColorScheme", { callback = diff_highlights })
