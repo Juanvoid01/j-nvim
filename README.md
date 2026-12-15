@@ -12,7 +12,9 @@ Run `./install.sh` from this repo, then open Neovim. The script installs to `${X
 
 ## Git comparison range
 
-Click **[Local changes ▾]** in the statusline to choose the comparison for this worktree. The menu supports the mouse wheel, hover, click, and keyboard navigation with ↑/↓ or j/k, Enter and Escape.
+Click **Local changes ▾** in the statusline to choose the comparison for this worktree. The menu supports the mouse wheel, hover, click, and keyboard navigation with ↑/↓ or j/k, Enter and Escape.
+
+When GitHub CLI (`gh`) is available, opening the menu checks for an open PR in the background. A matching branch and base show the PR number in the menu and the active PR button. Results are cached for one minute. Comparisons still use local Git refs and work offline.
 
 - **Full PR** compares against the merge base of HEAD and the target branch. Click the branch name on the right or press → to choose a different target. The default comes from the local `origin/HEAD` ref. If it's missing, pick a branch. No fetch or GitHub login is required.
 - **Local changes** compares against HEAD, including staged, unstaged and non-ignored untracked files.

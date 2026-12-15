@@ -789,6 +789,34 @@ vim.api.nvim_create_autocmd("BufWipeout", {
   end,
 })
 
+-- GitHub metadata is optional. Only query it when opening the menu.
+local pull_requests = {}
+local function pr_number(root, ref)
+  local pr = pull_requests[root]
+  if not pr or pr.branch ~= git_branches[root] or not pr.number then return end
+  if ref == "refs/remotes/origin/" .. pr.base or ref == "refs/heads/" .. pr.base then
+    return "#" .. pr.number
+  end
+end
+
+local function lookup_pr(root, redraw)
+  local branch, cached = git_branches[root], pull_requests[root]
+  if not branch or branch == "" or vim.fn.executable("gh") == 0 then return end
+  if cached and cached.branch == branch and os.time() - cached.checked < 60 then return end
+  local request = { branch = branch, checked = os.time() }
+  pull_requests[root] = request
+  git_async(root, { "env", "GH_PROMPT_DISABLED=1", "gh", "pr", "view", "--json",
+    "number,state,baseRefName,headRefName" }, function(code, out)
+    if code ~= 0 or pull_requests[root] ~= request or git_branches[root] ~= branch then return end
+    local ok, pr = pcall(vim.json.decode, table.concat(out))
+    if ok and type(pr) == "table" and pr.state == "OPEN" and pr.headRefName == branch then
+      request.number, request.base = pr.number, pr.baseRefName
+      redraw()
+      vim.cmd("redrawstatus")
+    end
+  end)
+end
+
 -- The menu owns its mappings and scratch buffer only while open.
 local range_menu
 function _G.nvim_range_click(_, _, button)
@@ -805,12 +833,15 @@ function _G.nvim_range_click(_, _, button)
     relative = "editor", anchor = "SW", row = vim.o.lines - vim.o.cmdheight - 1,
     col = math.max(0, math.min(vim.o.columns - width - 2, vim.fn.getmousepos().screencol - math.floor(width / 2))),
     width = width, height = height, border = "rounded", style = "minimal",
+    title = " Compare ", title_pos = "left",
   })
   range_menu = win
+  vim.wo[win].winhighlight = "Normal:RangeMenu,FloatBorder:RangeBorder,FloatTitle:RangeAccent,CursorLine:RangeFocus"
   vim.wo[win].wrap = false
   vim.wo[win].cursorline = true
   vim.wo[win].scrolloff = 0
   local ns = api.nvim_create_namespace("GitRangeMenu")
+  local colors = api.nvim_create_namespace("GitRangeColors")
   local entries, commits, branches = {}, {}, false
   local loading, more, base_col = false, true, 0
   local active = ranges[root]
@@ -834,6 +865,17 @@ function _G.nvim_range_click(_, _, button)
     vim.bo[buf].modifiable = true
     api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     vim.bo[buf].modifiable = false
+    api.nvim_buf_clear_namespace(buf, colors, 0, -1)
+    for i, line in ipairs(lines) do
+      local prefix = line:match("^✓ ") or "  "
+      if prefix ~= "  " then api.nvim_buf_add_highlight(buf, colors, "RangeSelected", i-1, 0, #prefix) end
+      if not branches and i == 1 then
+        api.nvim_buf_add_highlight(buf, colors, "RangeAccent", 0, #prefix, -1)
+      elseif not branches and i > 2 then
+        api.nvim_buf_add_highlight(buf, colors, "RangeAccent", i-1, #prefix, #prefix + 4)
+        api.nvim_buf_add_highlight(buf, colors, "RangeMuted", i-1, #prefix + 5, #prefix + 12)
+      end
+    end
     api.nvim_win_set_cursor(win, { math.min(cursor, #lines), 0 })
   end
   local function highlight()
@@ -841,8 +883,8 @@ function _G.nvim_range_click(_, _, button)
     api.nvim_buf_clear_namespace(buf, ns, 0, -1)
     if branches then return end
     local row = api.nvim_win_get_cursor(win)[1]
-    if row >= 3 then
-      api.nvim_buf_set_extmark(buf, ns, 2, 0, { end_row = row, hl_group = "Visual", hl_eol = true })
+    if row > 3 then
+      api.nvim_buf_set_extmark(buf, ns, 2, 0, { end_row = row - 1, hl_group = "RangeIncluded", hl_eol = true })
     end
   end
   local function page()
@@ -869,14 +911,19 @@ function _G.nvim_range_click(_, _, button)
       highlight()
     end)
   end
-  local function main()
-    branches = false
+  local function pr_entry()
     local target = targets[root]
     local name = target and target:gsub("^refs/heads/", ""):gsub("^refs/remotes/", "") or "Choose base"
-    name = shorten_statusline_label(name, width - 14) .. " ›"
+    local number = pr_number(root, target)
+    local label = number and width >= 28 and ("Full PR " .. number) or "Full PR"
+    name = shorten_statusline_label(name, width - #label - 6) .. " ›"
     base_col = width - vim.fn.strdisplaywidth(name)
+    return { text = label .. string.rep(" ", base_col - #label - 2) .. name, ref = target, kind = "pr" }
+  end
+  local function main()
+    branches = false
     entries = {
-      { text = "Full PR" .. string.rep(" ", base_col - 9) .. name, ref = target, kind = "pr" },
+      pr_entry(),
       { text = "Local changes" },
     }
     vim.list_extend(entries, commits)
@@ -936,6 +983,13 @@ function _G.nvim_range_click(_, _, button)
       if vim.fn.line("w$", win) >= #entries - 5 then page() end
     end,
   })
+  lookup_pr(root, function()
+    if alive() and not branches and entries[1] then
+      entries[1] = pr_entry()
+      draw()
+      highlight()
+    end
+  end)
   if targets[root] then return main() end
   git_async(root, { "git", "symbolic-ref", "-q", "refs/remotes/origin/HEAD" }, function(_, out)
     if alive() and not branches then
@@ -969,10 +1023,16 @@ function _G.nvim_statusline_left()
   local available = width - vim.api.nvim_eval_statusline("%l:%c %P", {}).width - 1
   local selector = ""
   if worktree ~= "" and available >= 8 then
-    local label = ranges[worktree] and ranges[worktree].label or "Local changes"
-    label = " [" .. shorten_statusline_label(label, math.min(32, available - 6)) .. " ▾]"
+    local range = ranges[worktree]
+    local label = range and range.label or "Local changes"
+    if range and range.kind == "pr" then
+      local number = pr_number(worktree, range.ref)
+      if number then label = "PR " .. number end
+    end
+    label = " " .. shorten_statusline_label(label, math.min(32, available - 6)) .. " ▾ "
     available = available - display_width(label)
-    selector = "%@v:lua.nvim_range_click@" .. label:gsub("%%", "%%%%") .. "%T"
+    selector = " %#RangeButton#%@v:lua.nvim_range_click@" .. label:gsub("%%", "%%%%") .. "%T%*"
+    available = available - 1
   end
   if file_width > available then
     if file_width > 0 and file_width - 2 <= available then
@@ -1853,6 +1913,14 @@ local function diff_highlights()
     set(0, name, hl)
   end
 
+  set(0, "RangeButton", { bg = light and "#d2e4fa" or "#273e58", fg = light and "#184979" or "#afd6ff", bold = true })
+  set(0, "RangeMenu", { bg = "#191e27", fg = "#dce3ed" })
+  set(0, "RangeBorder", { bg = "#191e27", fg = "#526781" })
+  set(0, "RangeAccent", { fg = "#9bcaff", bold = true })
+  set(0, "RangeSelected", { fg = "#93d6a5", bold = true })
+  set(0, "RangeMuted", { fg = "#929fb2" })
+  set(0, "RangeFocus", { bg = "#30445e" })
+  set(0, "RangeIncluded", { bg = "#222f40" })
   set(0, "StatusLine",           { bg = statusline_bg, fg = light and "#272d37" or "#e3e7ed" })
   set(0, "StatuslineGitAdded",    { bg = statusline_bg, fg = added_fg })
   set(0, "StatuslineGitRemoved",  { bg = statusline_bg, fg = removed_fg })
