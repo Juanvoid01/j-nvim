@@ -181,7 +181,7 @@ local function baseline(root)
   return ranges[root] and ranges[root].base or "HEAD"
 end
 
-local function git_async(root, args, done)
+local function git_async(root, args, done, input)
   local output = {}
   local job = vim.fn.jobstart(args, {
     cwd = root, stdout_buffered = true,
@@ -191,7 +191,12 @@ local function git_async(root, args, done)
     end,
     on_exit = function(_, code) done(code, output) end,
   })
-  if job <= 0 then done(1, {}) end
+  if job <= 0 then done(1, {}) return end
+  if input then
+    vim.fn.chansend(job, input)
+    vim.fn.chanclose(job, "stdin")
+  end
+  return job
 end
 
 local function publish_range(root, range)
@@ -1314,6 +1319,146 @@ do
       forget_buffer(args.buf)
     end,
   })
+end
+
+-- Inline blame always follows HEAD, independently of the diff range.
+do
+  local api = vim.api
+  local group = api.nvim_create_augroup("GitInlineBlame", { clear = true })
+  local ns = api.nvim_create_namespace("GitInlineBlame")
+  local enabled, active, cache = true, nil, {}
+
+  local function colors()
+    api.nvim_set_hl(0, "GitBlameAuthor", { fg = "#686e78" })
+    api.nvim_set_hl(0, "GitBlameText", { fg = "#505660" })
+  end
+  colors()
+  api.nvim_create_autocmd("ColorScheme", { group = group, callback = colors })
+
+  local function relative_time(timestamp)
+    local age = os.time() - timestamp
+    for _, unit in ipairs({
+      { 31536000, "year" }, { 2592000, "month" }, { 86400, "day" },
+      { 3600, "hour" }, { 60, "minute" },
+    }) do
+      if age >= unit[1] then
+        local n = math.floor(age / unit[1])
+        return n .. " " .. unit[2] .. (n == 1 and "" or "s") .. " ago"
+      end
+    end
+    return "just now"
+  end
+
+  local function parse(lines)
+    if not lines[1] then return end
+    if lines[1]:match("^0+ ") then return {} end
+    local entry = {}
+    for _, line in ipairs(lines) do
+      local key, value = line:match("^(%S+) (.*)")
+      if key == "author" then entry.author = value end
+      if key == "author-time" then entry.time = tonumber(value) end
+      if key == "summary" then entry.subject = value:gsub("%c", " ") end
+    end
+    if entry.author and entry.time and entry.subject then return entry end
+  end
+
+  local function display(state, entry)
+    local width = vim.fn.strdisplaywidth
+    local room = api.nvim_win_get_width(0) - vim.fn.getwininfo(state.win)[1].textoff
+      - width(api.nvim_get_current_line()) - 4
+    if room < 3 then return end
+    local author = entry.author or ""
+    local text = "Uncommitted changes"
+    if entry.author then
+      text = author .. " · " .. relative_time(entry.time) .. " · " .. entry.subject
+    end
+
+    local suffix = ""
+    if width(text) > room then
+      suffix = "..."
+      text = vim.fn.strcharpart(text, 0, room - #suffix)
+      while width(text) > room - #suffix do
+        text = vim.fn.strcharpart(text, 0, vim.fn.strchars(text) - 1)
+      end
+      text = text:gsub("%s+$", "")
+    end
+    local chunks = {
+      { "    " .. text:sub(1, #author), "GitBlameAuthor" },
+      { text:sub(#author + 1) .. suffix, "GitBlameText" },
+    }
+    api.nvim_buf_set_extmark(state.buf, ns, state.row - 1, 0, { virt_text = chunks, virt_text_pos = "eol" })
+  end
+
+  local function current(state)
+    return active == state and api.nvim_get_current_win() == state.win
+      and api.nvim_get_current_buf() == state.buf and api.nvim_get_mode().mode == "n"
+      and api.nvim_win_get_cursor(0)[1] == state.row and api.nvim_buf_get_changedtick(0) == state.tick
+  end
+
+  local function lookup(state)
+    if not current(state) then return end
+    local dir = git_directory(state.buf)
+    local path = api.nvim_buf_get_name(state.buf)
+    if not dir or vim.fn.isdirectory(dir) == 0 or vim.fn.foldclosed(state.row) >= 0 then return end
+    if api.nvim_buf_line_count(0) == 1 and api.nvim_get_current_line() == "" then return end
+    state.job = git_async(dir, { "git", "rev-parse", "--verify", "HEAD" }, function(code, out)
+      if not current(state) then return end
+      state.job = nil
+      if code ~= 0 then return end
+      if cache.path ~= path or cache.buf ~= state.buf or cache.tick ~= state.tick or cache.head ~= out[1] then
+        cache = { path = path, buf = state.buf, tick = state.tick, head = out[1], order = {} }
+      end
+      local row = state.row
+      if cache[row] then return display(state, cache[row]) end
+
+      local lines = api.nvim_buf_get_lines(0, 0, -1, false)
+      local eol = vim.bo.fileformat == "dos" and "\r\n" or "\n"
+      local input = table.concat(lines, eol) .. (vim.bo.endofline and eol or "")
+      if vim.bo.bomb then input = "\239\187\191" .. input end
+      state.job = git_async(dir, {
+        "git", "blame", "--line-porcelain", "-L", row .. ",+1", "--contents", "-", "--", vim.fs.basename(path),
+      }, function(status, output)
+        if not current(state) then return end
+        state.job = nil
+        if status ~= 0 then return end
+        local entry = parse(output)
+        if not entry then return end
+        if #cache.order == 64 then cache[table.remove(cache.order, 1)] = nil end
+        table.insert(cache.order, row)
+        cache[row] = entry
+        display(state, entry)
+      end, input)
+    end)
+  end
+
+  local function clear()
+    local state = active
+    active = nil
+    if not state then return end
+    stop_git_timer(state)
+    if state.job then pcall(vim.fn.jobstop, state.job) end
+    if api.nvim_buf_is_loaded(state.buf) then api.nvim_buf_clear_namespace(state.buf, ns, 0, -1) end
+  end
+
+  local function refresh()
+    clear()
+    local buf, win = api.nvim_get_current_buf(), api.nvim_get_current_win()
+    if not enabled or api.nvim_get_mode().mode ~= "n" or not is_git_file(buf) or vim.bo.binary
+      or vim.wo.diff or vim.fn.win_gettype() ~= "" or api.nvim_win_get_config(win).relative ~= "" then return end
+    local state = { buf = buf, win = win, row = api.nvim_win_get_cursor(win)[1], tick = api.nvim_buf_get_changedtick(buf) }
+    active = state
+    state.timer = vim.defer_fn(function() lookup(state) end, 300)
+  end
+
+  api.nvim_create_autocmd({ "BufLeave", "WinLeave", "InsertEnter", "FocusLost" }, { group = group, callback = clear })
+  api.nvim_create_autocmd({ "BufEnter", "WinEnter", "CursorMoved", "TextChanged", "ModeChanged",
+    "BufWritePost", "BufFilePost", "WinResized" }, { group = group, callback = refresh })
+  api.nvim_create_autocmd(git_refresh_events, { group = group, callback = refresh })
+  vim.keymap.set({ "n", "i", "v" }, "<F8>", function()
+    enabled = not enabled
+    refresh()
+    vim.notify("Inline blame " .. (enabled and "enabled" or "disabled"))
+  end, { desc = "Toggle inline Git blame" })
 end
 
 -- Live Git diff for the active file.

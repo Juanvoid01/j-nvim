@@ -7,6 +7,7 @@ My personal Neovim config in a single `init.lua`, with no third-party plugins. I
 - `F4` toggles the terminal.
 - `F5` or the **Diff** button at the top right of the code pane toggles the live Git diff.
 - In diff view, use `F6` (↑) for the previous change and `F7` (↓) for the next. The counter above the diff pane starts at zero and tracks the last block start you passed. Between blocks, ↑ returns to the preceding change and ↓ jumps to the following one. Each block has clickable arrows on the blank row above it for jumping to its neighbors. Hover in normal mode to see the shortcuts.
+- `F8` toggles inline Git blame. Enabled by default, it shows the author, age and commit subject after 300 ms on a line. It follows `HEAD` in every comparison mode and labels local edits, including unsaved ones, as **Uncommitted changes**.
 
 Run `./install.sh` from this repo, then open Neovim. The script installs to `${XDG_CONFIG_HOME:-$HOME/.config}/nvim/init.lua` and asks you to move a different existing `init.lua` first. Git powers the Git features.
 
