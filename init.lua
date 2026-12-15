@@ -41,11 +41,11 @@ do
   end, { desc = "Toggle folder explorer" })
 
   function _G.nvim_netrw_target(islocal, entry)
+    local sidebar = api.nvim_get_current_win()
+    local standalone = islocal == 1 and vim.fn.winnr("$") == 1
+    if not standalone and vim.t.nvim_sidebar_win ~= sidebar then return -1 end
+    if entry == "" or entry:sub(-1) == "/" then return -1 end
     local target = vim.w.netrw_editor_win
-    if vim.t.nvim_sidebar_win ~= api.nvim_get_current_win() or vim.t.netrw_lexbufnr ~= api.nvim_get_current_buf()
-      or entry == "" or entry:sub(-1) == "/" then
-      return -1
-    end
     if islocal == 1 then
       local path = netrw("ComposePath", vim.b.netrw_curdir, entry)
       if vim.fn.isdirectory(netrw("NetrwFile", path)) == 1 then
@@ -63,11 +63,18 @@ do
         end
       end
       if not target then
-        local sidebar = api.nvim_get_current_win()
+        local width = api.nvim_win_get_width(sidebar)
         vim.cmd("rightbelow vnew")
         target = api.nvim_get_current_win()
         vim.wo[target].winfixwidth = false
         api.nvim_set_current_win(sidebar)
+        if standalone then
+          vim.t.nvim_sidebar_win = sidebar
+          vim.t.netrw_lexbufnr = api.nvim_get_current_buf()
+          local size = vim.g.netrw_winsize
+          api.nvim_win_set_width(sidebar, size > 0 and math.floor(width * size / 100) or -size)
+          vim.wo.winfixwidth = true
+        end
       end
       vim.w.netrw_editor_win = target
     end
@@ -507,19 +514,6 @@ local function render_netrw_git(buf, worktree)
   local open = tree and (vim.w[win].netrw_treedict or {}) or {}
   vim.w[win].git_counts = stats.folders[root] and stats.folders[root].counts or { M = 0, N = 0, D = 0 }
   vim.wo[win].winbar = netrw_bar
-  -- Netrw otherwise opens the entry under the cursor after a winbar click.
-  if vim.g.netrw_mousemaps == 1 then
-    local function mouse(fallback)
-      local pos = vim.fn.getmousepos()
-      if pos.winid ~= 0 and pos.winrow == 1 and vim.wo[pos.winid].winbar ~= "" then
-        return "<LeftMouse>"
-      end
-      return fallback
-    end
-    local opts = { buffer = buf, expr = true }
-    vim.keymap.set("n", "<LeftMouse>", function() return mouse("<Plug>NetrwLeftmouse") end, opts)
-    vim.keymap.set("n", "<2-LeftMouse>", function() return mouse("<Plug>Netrw2Leftmouse") end, opts)
-  end
   local lines = explorer_lines(buf, first)
   local visible = vim.w[win].git_only_changes and {} or nil
   local parents = { [0] = root }
@@ -855,12 +849,39 @@ vim.api.nvim_create_autocmd(git_refresh_events, {
     end
   end,
 })
+-- Use the same file target as Enter, leaving winbar clicks to Neovim.
+local function explorer_selection(pos)
+  if pos.winid == 0 or pos.line == 0 then return end
+  local buf = vim.api.nvim_win_get_buf(pos.winid)
+  local directory = netrw_directory(buf)
+  if directory and not directory:find("://", 1, true)
+    and pos.line >= (vim.w[pos.winid].netrw_bannercnt or 1)
+    and pos.wincol <= vim.api.nvim_win_get_width(pos.winid) then
+    return "<LeftMouse><Cmd>call NvimNetrwEnter(1)<CR>"
+  end
+end
+
+local function explorer_mouse(buf)
+  if vim.g.netrw_mousemaps ~= 1 then return end
+  local function mouse(fallback)
+    local pos = vim.fn.getmousepos()
+    if pos.winid ~= 0 and pos.winrow == 1 and vim.wo[pos.winid].winbar ~= "" then
+      return "<LeftMouse>"
+    end
+    return explorer_selection(pos) or fallback
+  end
+  local opts = { buffer = buf, expr = true }
+  vim.keymap.set("n", "<LeftMouse>", function() return mouse("<Plug>NetrwLeftmouse") end, opts)
+  vim.keymap.set("n", "<2-LeftMouse>", function() return mouse("<Plug>Netrw2Leftmouse") end, opts)
+end
+
 vim.api.nvim_create_autocmd("FileType", {
   group = statusline_git,
   pattern = "netrw",
   callback = function(args)
     vim.schedule(function()
       if vim.api.nvim_buf_is_loaded(args.buf) then
+        explorer_mouse(args.buf)
         refresh_git_diff(args.buf)
       end
     end)
@@ -2014,7 +2035,11 @@ do
   end
 
   vim.keymap.set("n", "<LeftMouse>", function()
-    local block, forward = arrow_at(vim.fn.getmousepos())
+    local pos = vim.fn.getmousepos()
+    if pos.winid == vim.t.nvim_sidebar_win and pos.winrow > 1 then
+      return explorer_selection(pos) or "<LeftMouse>"
+    end
+    local block, forward = arrow_at(pos)
     if not block then return "<LeftMouse>" end
     vim.schedule(function() jump_block(forward, block) end)
     return ""

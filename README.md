@@ -13,6 +13,8 @@ Run `./install.sh` from this repo, then open Neovim. The script installs to `${X
 
 ## File explorer
 
+When you start with `nvim .`, press Enter or click a file to open it on the right. The explorer stays on the left and reuses the editor pane for later selections. Press `F2` to hide or reopen it.
+
 The top bar counts modified, added and deleted files under the current folder for the selected Git range. Narrow windows use **M**, **A** and **D**. Click **Only modified** to keep all three kinds of changes and the folders leading to them. Click **Show all files** to restore the full listing. The buttons shorten to **Changes** and **Show all** or **All** when space is tight.
 
 ## Git comparison range
