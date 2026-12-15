@@ -15,7 +15,7 @@ Run `./install.sh` from this repo, then open Neovim. The script installs to `${X
 
 When you start with `nvim .`, press Enter or click a file to open it on the right. The explorer stays on the left and reuses the editor pane for later selections. Press `F2` to hide or reopen it.
 
-The top bar counts modified, added and deleted files under the current folder for the selected Git range. Narrow windows use **M**, **A** and **D**. Click **Only modified** to keep all three kinds of changes and the folders leading to them. Click **Show all files** to restore the full listing. The buttons shorten to **Changes** and **Show all** or **All** when space is tight.
+The sidebar defaults to 22% of the window width. A single header replaces the netrw banner. It shows the folder name when space permits and counts modified (**M**), added (**A**) and deleted (**D**) files for the selected Git range. The button shows the current view. Click **All files** to filter to changes and their parent folders. Click **Only modified** to return to the full listing. Narrow windows shorten the labels.
 
 ## Git comparison range
 

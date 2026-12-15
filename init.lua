@@ -10,7 +10,8 @@ end,  { desc = "Toggle absolute/relative line number" })
 
 
 
-vim.g.netrw_winsize = 30
+vim.g.netrw_banner = 0
+vim.g.netrw_winsize = 22
 do
   local api = vim.api
   local netrw = vim.fn["netrw#Call"]
@@ -432,27 +433,32 @@ local netrw_bar = "%{%v:lua.nvim_explorer_bar()%}"
 
 function _G.nvim_explorer_bar()
   local win = vim.api.nvim_get_current_win()
-  local counts = vim.w[win].git_counts
-  if not counts then return "" end
   local width = vim.api.nvim_win_get_width(win)
+  local directory = netrw_directory(vim.api.nvim_win_get_buf(win)) or ""
+  local folder = vim.fn.strtrans(vim.fn.fnamemodify(directory, ":t"))
+  local function title(room)
+    return shorten_statusline_label(folder, room - 1):gsub("%%", "%%%%") .. "/"
+  end
+  local counts = vim.w[win].git_counts
+  if not counts then return title(width) end
+
   local filtered = vim.w[win].git_only_changes
-  local label = filtered and "[Show all files]" or "[Only modified]"
-  local function summary(m, n, d)
-    return netrw_git_column_format({
-      { counts.M .. m, "NetrwGitModified" },
-      { counts.N .. n, "NetrwGitNew" },
-      { counts.D .. d, "NetrwGitDeleted" },
-    })
-  end
+  local label = filtered and "[Only modified]" or "[All files]"
   local digits = #tostring(counts.M) + #tostring(counts.N) + #tostring(counts.D)
-  local text = summary(" modified ", " added ", " deleted")
-  if digits + 26 + #label > width then
-    text = summary("M ", "A ", "D")
-    if digits + 6 + #label > width then label = filtered and "[Show all]" or "[Changes]" end
-    if filtered and digits + 6 + #label > width then label = "[All]" end
-    if digits + 6 + #label > width then text = "" end
-  end
-  return text .. "%=%#RangeButton#%@v:lua.nvim_explorer_toggle@" .. label .. "%T%*"
+  local room = width - digits - 6
+  if room < #label then label = filtered and "[Changes]" or "[All]" end
+  if room < #label then label = filtered and "[Mod]" or "[All]" end
+  local button = "%=%#RangeButton#%@v:lua.nvim_explorer_toggle@" .. label .. "%T%*"
+  if room < #label then return button end
+
+  local summary = netrw_git_column_format({
+    { counts.M .. "M ", "NetrwGitModified" },
+    { counts.N .. "A ", "NetrwGitNew" },
+    { counts.D .. "D", "NetrwGitDeleted" },
+  })
+  local available = room - #label - 2
+  local prefix = available >= 6 and (title(available) .. "  ") or ""
+  return prefix .. summary .. button
 end
 
 -- Keep the original listing until netrw rebuilds it (navigation, sorting or refresh).
@@ -496,15 +502,15 @@ local function render_netrw_git(buf, worktree)
   local win = vim.fn.win_findbuf(buf)[1]
   if not win then return end
   local first = math.max(0, (vim.w[win].netrw_bannercnt or 1) - 1)
+  vim.w[win].git_counts = nil
+  vim.wo[win].winbar = netrw_bar
   if not (stats and directory) then
-    if vim.wo[win].winbar == netrw_bar then vim.wo[win].winbar = "" end
     if netrw_lists[buf] then set_explorer_lines(buf, win, first, explorer_lines(buf, first)) end
     clear_netrw_git_column(win)
     return
   end
   local style = vim.w[win].netrw_liststyle or vim.g.netrw_liststyle or 0
   if style ~= 0 and style ~= 3 then
-    if vim.wo[win].winbar == netrw_bar then vim.wo[win].winbar = "" end
     clear_netrw_git_column(win)
     return
   end
@@ -513,7 +519,6 @@ local function render_netrw_git(buf, worktree)
   local root = (tree and (vim.w[win].netrw_treetop or directory) or directory):gsub("/+$", "")
   local open = tree and (vim.w[win].netrw_treedict or {}) or {}
   vim.w[win].git_counts = stats.folders[root] and stats.folders[root].counts or { M = 0, N = 0, D = 0 }
-  vim.wo[win].winbar = netrw_bar
   local lines = explorer_lines(buf, first)
   local visible = vim.w[win].git_only_changes and {} or nil
   local parents = { [0] = root }
@@ -625,7 +630,7 @@ end
 function _G.nvim_explorer_toggle(_, _, button)
   if button ~= "l" then return end
   local win = vim.fn.getmousepos().winid
-  if not vim.api.nvim_win_is_valid(win) or vim.wo[win].winbar ~= netrw_bar then return end
+  if not vim.api.nvim_win_is_valid(win) or vim.wo[win].winbar ~= netrw_bar or not vim.w[win].git_counts then return end
   local buf = vim.api.nvim_win_get_buf(win)
   vim.w[win].git_only_changes = not vim.w[win].git_only_changes
   render_netrw_git(buf, statusline_worktree(buf))
