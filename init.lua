@@ -404,7 +404,9 @@ local function render_netrw_git(buf, worktree)
     end
   end
   if not tree then
-    add_deleted(root, vim.api.nvim_buf_line_count(buf) - 1, "")
+    -- Keep deletions near the top, below the first navigable netrw row.
+    -- Virtual lines at the end can fall below the last reachable line.
+    add_deleted(root, math.min(first, vim.api.nvim_buf_line_count(buf) - 1), "")
   end
 
   if #entries == 0 then
