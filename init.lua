@@ -705,7 +705,6 @@ vim.api.nvim_create_autocmd("BufWipeout", {
   end,
 })
 
-local diff_controls
 function _G.nvim_statusline_left()
   local buf = vim.api.nvim_get_current_buf()
   local filename = vim.fn.expand("%")
@@ -726,8 +725,7 @@ function _G.nvim_statusline_left()
   local display_width = vim.fn.strdisplaywidth
   local width = vim.o.laststatus == 3 and vim.o.columns or vim.api.nvim_win_get_width(0)
   local flags = vim.api.nvim_eval_statusline("%h%m%r", {}).width
-  local controls, control_width = diff_controls()
-  local available = width - vim.api.nvim_eval_statusline("%l:%c %P", {}).width - control_width - 1
+  local available = width - vim.api.nvim_eval_statusline("%l:%c %P", {}).width - 1
   if file_width > available then
     if file_width > 0 and file_width - 2 <= available then
       file_counts, file_width = file_counts:sub(3), file_width - 2
@@ -773,11 +771,10 @@ function _G.nvim_statusline_left()
 
   return "%<" .. shorten_statusline_label(filename, available):gsub("%%", "%%%%")
     .. (flags > 0 and " %h%m%r" or "") .. file_counts .. branch_segment
-    .. "%=%l:%c %P" .. controls
 end
 
 vim.opt.laststatus = 3
-vim.opt.statusline = "%{%v:lua.nvim_statusline_left()%}"
+vim.opt.statusline = "%{%v:lua.nvim_statusline_left()%}%=%l:%c %P"
 
 local git_baseline_command = [[
 missing_file() {
@@ -1005,6 +1002,18 @@ end
 do
   local api = vim.api
   local previews = {}
+  local bar = "%{%v:lua.nvim_diff_bar()%}"
+  local function update_bar(win)
+    local view = previews[api.nvim_win_get_tabpage(win)]
+    local buf = api.nvim_win_get_buf(win)
+    local show = is_git_file(buf) or (view and buf == view.buf)
+    local opts = vim.wo[win]
+    if show and opts.winbar == "" then
+      opts.winbar = bar
+    elseif not show and opts.winbar == bar then
+      opts.winbar = ""
+    end
+  end
   local marks = api.nvim_create_namespace("GitDiffPreview")
   local padding_marks = api.nvim_create_namespace("GitDiffPreviewPadding")
   local applied_padding = {}
@@ -1091,6 +1100,19 @@ do
       })
     end
     api.nvim_win_set_cursor(view.win, { math.min(cursor[1], #lines), cursor[2] })
+    -- Overlay the blank context row without shifting the aligned source lines.
+    view.arrows = {}
+    for i, block in ipairs(blocks or {}) do
+      local row = block.context
+      if lines[row] == "" and #blocks > 1 then
+        local up, down = blocks[i - 1], blocks[i + 1]
+        view.arrows[row] = { up = up, down = down }
+        api.nvim_buf_set_extmark(view.buf, marks, row - 1, 0, {
+          virt_text = { { (up and "[↑]" or "   ") .. " " .. (down and "[↓]" or "   "), "Special" } },
+          virt_text_pos = "right_align",
+        })
+      end
+    end
     view.virtual, view.highlights = virtual, highlights
     update_source_decorations(view.source)
     sync_preview_scroll(view)
@@ -1127,7 +1149,10 @@ do
     for _, hunk in ipairs(hunks) do
       local old_start, old_count, new_start, new_count = unpack(hunk)
       local start = math.min(#current, new_start + (new_count == 0 and 1 or 0))
-      blocks[#blocks + 1] = { start = start, finish = start + math.max(1, new_count) - 1 }
+      blocks[#blocks + 1] = {
+        start = start, finish = start + math.max(1, new_count) - 1,
+        context = new_count == 0 and new_start or new_start - 1,
+      }
       if old_count > 0 then
         -- For a pure deletion, Git gives the number of the preceding new line.
         local anchor = new_count == 0 and new_start or new_start - 1
@@ -1222,7 +1247,7 @@ do
       stop_git_timer(view)
       local old_source = view.source
       view.source, view.filename, view.baseline = buf, filename, nil
-      view.virtual, view.highlights, view.blocks = nil, nil, nil
+      view.virtual, view.highlights, view.blocks, view.arrows = nil, nil, nil, nil
       update_source_decorations(old_source)
       load_preview_baseline(view)
     else
@@ -1270,6 +1295,7 @@ do
 
     view = { tab = tab, win = preview_win, buf = buf, original_winfixwidth = original_winfixwidth }
     previews[tab] = view
+    update_bar(preview_win)
     api.nvim_set_current_win(win)
     follow_preview_source()
     if not view.source then
@@ -1293,20 +1319,20 @@ do
       return 0, 0
     end
     local row = api.nvim_win_get_cursor(view.source_win)[1]
-    local previous, current
+    local previous, current = nil, 0
     for i, block in ipairs(view.blocks) do
       if row < block.start then
         return current, #view.blocks, previous, block.start
-      elseif row <= block.finish then
-        current = i
-      else
+      end
+      current = i
+      if row > block.finish then
         previous = block.start
       end
     end
     return current, #view.blocks, previous
   end
 
-  local function jump_block(forward)
+  local function jump_block(forward, block)
     local view = previews[api.nvim_get_current_tabpage()]
     if not view then return end
     if view.timer then
@@ -1316,6 +1342,7 @@ do
     local _, _, previous, following = block_positions(view)
     local target = previous
     if forward then target = following end
+    if block then target = math.min(block.start, api.nvim_buf_line_count(view.source)) end
     if not target then return end
     api.nvim_set_current_win(view.source_win)
     api.nvim_win_set_cursor(view.source_win, { target, 0 })
@@ -1328,36 +1355,54 @@ do
 
   function _G.nvim_diff_click(id, _, button)
     if button ~= "l" then return end
-    if id == 5 then toggle_preview() else jump_block(id == 7) end
+    if id == 5 then
+      toggle_preview()
+    else
+      local view = previews[api.nvim_get_current_tabpage()]
+      if view and view.blocks then jump_block(true, view.blocks[2]) end
+    end
   end
 
-  -- Measure the buttons from the right edge of the global statusline.
-  diff_controls = function(mouse_col)
+  local function diff_controls(win, mouse_col)
     local view = previews[api.nvim_get_current_tabpage()]
-    local format, width, hint = "", 0, nil
-    local function prepend(label, key, help)
-      local right = vim.o.columns - width
-      width = width + vim.fn.strdisplaywidth(label)
-      if key then
-        if mouse_col and mouse_col <= right and mouse_col > vim.o.columns - width then
-          hint = help .. " (F" .. key .. ")"
-        end
-        label = "%" .. key .. "@v:lua.nvim_diff_click@" .. label .. "%T"
+    if view and win == view.win then
+      local current, total = block_positions(view)
+      local counter = "%=" .. current .. "/" .. total
+      -- A change on line one has no context row for its next button.
+      if total > 1 and view.blocks[1].context == 0 and vim.fn.line("w0", win) == 1 then
+        local hover = mouse_col and mouse_col > api.nvim_win_get_width(win) - 3
+        return counter .. " %7@v:lua.nvim_diff_click@[↓]%T", hover and "Next diff block (F7)" or nil
       end
-      format = label .. format
+      return counter
     end
-    if view then
-      local current, total, previous, following = block_positions(view)
-      if following then prepend(" [↓]", 7, "Next diff block") else prepend("    ") end
-      local index = tostring(current or (total == 0 and 0 or "–"))
-      prepend(" " .. string.rep(" ", #tostring(total) - vim.fn.strdisplaywidth(index)) .. index .. "/" .. total)
-      if previous then prepend(" [↑]", 6, "Previous diff block") else prepend("    ") end
-      prepend(" [Close diff]", 5, "Close Git diff")
-    elseif is_git_file(api.nvim_get_current_buf()) then
-      prepend(" [Diff]", 5, "Open Git diff")
+    local label = view and "[Close diff]" or "[Diff]"
+    local hint
+    if mouse_col and mouse_col > api.nvim_win_get_width(win) - #label then
+      hint = view and "Close Git diff (F5)" or "Open Git diff (F5)"
     end
-    return format, width, hint
+    return "%=%5@v:lua.nvim_diff_click@" .. label .. "%T", hint
   end
+
+  function _G.nvim_diff_bar()
+    return (diff_controls(api.nvim_get_current_win()))
+  end
+
+  local function arrow_at(pos)
+    local view = previews[api.nvim_get_current_tabpage()]
+    if not view or pos.winid ~= view.win or not view.arrows then return end
+    local arrows = view.arrows[pos.line]
+    if not arrows or vim.fn.screenpos(view.win, pos.line, 1).row ~= pos.screenrow then return end
+    local offset = api.nvim_win_get_width(view.win) - pos.wincol
+    if offset >= 4 and offset <= 6 then return arrows.up, false end
+    if offset >= 0 and offset <= 2 then return arrows.down, true end
+  end
+
+  vim.keymap.set("n", "<LeftMouse>", function()
+    local block, forward = arrow_at(vim.fn.getmousepos())
+    if not block then return "<LeftMouse>" end
+    vim.schedule(function() jump_block(forward, block) end)
+    return ""
+  end, { expr = true })
 
   if vim.fn.exists("+mousemoveevent") == 1 then
     vim.o.mousemoveevent = true
@@ -1365,8 +1410,11 @@ do
     vim.keymap.set("n", "<MouseMove>", function()
       local pos = vim.fn.getmousepos()
       local hint
-      if pos.screenrow == vim.o.lines - vim.o.cmdheight then
-        hint = select(3, diff_controls(pos.screencol))
+      if pos.winid ~= 0 and pos.winrow == 1 and vim.wo[pos.winid].winbar == bar then
+        hint = select(2, diff_controls(pos.winid, pos.wincol))
+      else
+        local block, forward = arrow_at(pos)
+        if block then hint = forward and "Next diff block (F7)" or "Previous diff block (F6)" end
       end
       if hint ~= last_hint then
         api.nvim_echo({ { hint or "", "ModeMsg" } }, false, {})
@@ -1376,6 +1424,21 @@ do
   end
 
   local group = api.nvim_create_augroup("GitDiffPreview", { clear = true })
+  api.nvim_create_autocmd({ "BufWinEnter", "WinEnter", "BufFilePost", "FileType" }, {
+    group = group,
+    callback = function()
+      update_bar(api.nvim_get_current_win())
+    end,
+  })
+  api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
+    group = group,
+    callback = function()
+      local view = previews[api.nvim_get_current_tabpage()]
+      if view and view.source_win == api.nvim_get_current_win() then
+        vim.cmd("redrawstatus")
+      end
+    end,
+  })
   api.nvim_create_autocmd({ "BufEnter", "WinEnter", "BufFilePost" }, {
     group = group,
     callback = function()
