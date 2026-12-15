@@ -9,3 +9,13 @@ My personal Neovim config in a single `init.lua`, with no third-party plugins. I
 - In diff view, use `F6` (↑) for the previous change and `F7` (↓) for the next. The counter above the diff pane starts at zero and tracks the last block start you passed. Between blocks, ↑ returns to the preceding change and ↓ jumps to the following one. Each block has clickable arrows on the blank row above it for jumping to its neighbors. Hover in normal mode to see the shortcuts.
 
 Run `./install.sh` from this repo, then open Neovim. The script installs to `${XDG_CONFIG_HOME:-$HOME/.config}/nvim/init.lua` and asks you to move a different existing `init.lua` first. Git powers the Git features.
+
+## Git comparison range
+
+Click **[Local changes ▾]** in the statusline to choose the comparison for this worktree. The menu supports the mouse wheel, hover, click, and keyboard navigation with ↑/↓ or j/k, Enter and Escape.
+
+- **Full PR** compares against the merge base of HEAD and the target branch. Click the branch name on the right or press → to choose a different target. The default comes from the local `origin/HEAD` ref. If it's missing, pick a branch. No fetch or GitHub login is required.
+- **Local changes** compares against HEAD, including staged, unstaged and non-ignored untracked files.
+- **+N** includes the selected commit, all newer commits and local changes. The list follows first parents, newest first. Selecting +2 compares against the parent of the second commit. New commits extend the range.
+
+All modes show net changes. The statusline and explorer use files on disk. Gutter signs and the F5 preview also reflect unsaved edits. Selections reset to Local changes when switching branches or restarting Neovim.

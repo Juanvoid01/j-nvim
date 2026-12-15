@@ -176,10 +176,81 @@ local function statusline_git_counts(added, removed)
 end
 
 -- A private index lets Git count new files without staging anything in the repository.
+local ranges, requests, targets = {}, {}, {}
+local function baseline(root)
+  return ranges[root] and ranges[root].base or "HEAD"
+end
+
+local function git_async(root, args, done)
+  local output = {}
+  local job = vim.fn.jobstart(args, {
+    cwd = root, stdout_buffered = true,
+    on_stdout = function(_, lines)
+      if lines[#lines] == "" then table.remove(lines) end
+      output = lines
+    end,
+    on_exit = function(_, code) done(code, output) end,
+  })
+  if job <= 0 then done(1, {}) end
+end
+
+local function publish_range(root, range)
+  requests[root] = nil
+  ranges[root] = range
+  git_diff_stats[root] = nil
+  vim.schedule(function()
+    vim.api.nvim_exec_autocmds("User", { pattern = "GitRangeChanged", data = root })
+    vim.cmd("redrawstatus")
+  end)
+end
+
+-- Keep the inclusive boundary pinned even when new commits arrive.
+local resolve_range_command = [[
+set -e
+if [ "$1" = pr ]; then
+  git merge-base HEAD "$2"
+else
+  git merge-base --is-ancestor "$2" HEAD
+  parent=$(git rev-parse --verify -q "$2^1") || {
+    test "$(git rev-parse --is-shallow-repository)" = false || exit 1
+    parent=$(git hash-object -t tree --stdin </dev/null)
+  }
+  printf '%s\n' "$parent"
+  git rev-list --first-parent --count "$2..HEAD"
+fi
+]]
+
+local function choose_range(root, item, refreshing)
+  if not item then return publish_range(root, nil) end
+  local token = {}
+  requests[root] = token
+  git_async(root, { "sh", "-c", resolve_range_command, "git-range", item.kind, item.ref }, function(code, out)
+    if requests[root] ~= token then return end
+    requests[root] = nil
+    if code ~= 0 or not out[1] then
+      if refreshing then publish_range(root, nil) end
+      vim.notify("Cannot compare against " .. item.ref .. ". Check the base or available history.", vim.log.levels.WARN)
+      return
+    end
+    local range = { kind = item.kind, ref = item.ref, base = out[1] }
+    if item.kind == "pr" then
+      range.label = "PR → " .. item.ref:gsub("^refs/heads/", ""):gsub("^refs/remotes/", "")
+    else
+      range.count = tonumber(out[2]) + 1
+      range.label = "+" .. range.count .. (range.count == 1 and " commit" or " commits")
+    end
+    local old = ranges[root]
+    if not old or old.kind ~= range.kind or old.base ~= range.base or old.label ~= range.label or old.ref ~= range.ref then
+      publish_range(root, range)
+    end
+  end)
+end
+
+
 local git_diff_command = [[
 set -eu
 export LC_ALL=C GIT_OPTIONAL_LOCKS=0
-base=$(git rev-parse --verify -q HEAD) || base=$(git hash-object -t tree --stdin </dev/null)
+base=$(git rev-parse --verify -q "$1") || base=$(git hash-object -t tree --stdin </dev/null)
 if [ -n "$(git ls-files --others --exclude-standard | head -n 1)" ]; then
   index=$(git rev-parse --path-format=absolute --git-path index)
   objects=$(git rev-parse --path-format=absolute --git-path objects)
@@ -229,6 +300,8 @@ local function git_directory(buf)
 end
 
 local function statusline_worktree(buf)
+  buf = vim.b[buf].git_preview_source or buf
+  if not vim.api.nvim_buf_is_valid(buf) then return "" end
   local repository = git_directories[git_directory(buf)]
   return repository and repository.worktree or ""
 end
@@ -258,6 +331,9 @@ local function resolve_git_repository(directory, refresh, callback)
     local waiting = repository.waiting
     repository.worktree, repository.waiting = worktree, nil
     if worktree ~= "" then
+      if git_branches[worktree] and git_branches[worktree] ~= branch then
+        publish_range(worktree, nil)
+      end
       git_branches[worktree] = branch
     end
     for _, notify in ipairs(waiting) do
@@ -583,17 +659,18 @@ local function refresh_worktree_diff(worktree, refresh)
     return
   end
   local pending = git_diff_jobs[worktree]
-  if pending then
+  if pending and pending.base == baseline(worktree) then
     pending.refresh = pending.refresh or refresh
     return
   end
 
-  local request = {}
+  local request = { base = baseline(worktree) }
   git_diff_jobs[worktree] = request
-  local job = vim.fn.jobstart({ "sh", "-c", git_diff_command }, {
+  local job = vim.fn.jobstart({ "sh", "-c", git_diff_command, "git-stats", request.base }, {
     cwd = worktree,
     stdout_buffered = true,
     on_stdout = function(_, output)
+      if git_diff_jobs[worktree] ~= request or request.base ~= baseline(worktree) then return end
       git_diff_jobs[worktree] = nil
 
       local files, added, removed, tracked_folders = parse_git_diff(output, worktree)
@@ -655,9 +732,16 @@ vim.api.nvim_create_autocmd({ "VimEnter", "BufEnter", "BufFilePost", "BufWritePo
   end,
 })
 local git_refresh_events = { "FocusGained", "ShellCmdPost", "TermClose" }
+vim.api.nvim_create_autocmd("User", {
+  group = statusline_git, pattern = "GitRangeChanged",
+  callback = function(args) refresh_worktree_diff(args.data, true) end,
+})
 vim.api.nvim_create_autocmd(git_refresh_events, {
   group = statusline_git,
   callback = function()
+    for root, item in pairs(ranges) do
+      if not requests[root] then choose_range(root, item, true) end
+    end
     local seen = {}
     for _, win in ipairs(vim.api.nvim_list_wins()) do
       local buf = vim.api.nvim_win_get_buf(win)
@@ -705,6 +789,163 @@ vim.api.nvim_create_autocmd("BufWipeout", {
   end,
 })
 
+-- The menu owns its mappings and scratch buffer only while open.
+local range_menu
+function _G.nvim_range_click(_, _, button)
+  if button ~= "l" or range_menu then return end
+  local api = vim.api
+  local root = statusline_worktree(api.nvim_get_current_buf())
+  if root == "" then return end
+  local width = math.min(76, vim.o.columns - 2)
+  local height = math.min(13, vim.o.lines - vim.o.cmdheight - 4)
+  if width < 18 or height < 3 then return end
+  local buf = api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "wipe"
+  local win = api.nvim_open_win(buf, true, {
+    relative = "editor", anchor = "SW", row = vim.o.lines - vim.o.cmdheight - 1,
+    col = math.max(0, math.min(vim.o.columns - width - 2, vim.fn.getmousepos().screencol - math.floor(width / 2))),
+    width = width, height = height, border = "rounded", style = "minimal",
+  })
+  range_menu = win
+  vim.wo[win].wrap = false
+  vim.wo[win].cursorline = true
+  vim.wo[win].scrolloff = 0
+  local ns = api.nvim_create_namespace("GitRangeMenu")
+  local entries, commits, branches = {}, {}, false
+  local loading, more, base_col = false, true, 0
+  local active = ranges[root]
+  local function alive() return range_menu == win and api.nvim_win_is_valid(win) end
+  local function close()
+    if alive() then api.nvim_win_close(win, true) end
+  end
+  api.nvim_create_autocmd("WinClosed", {
+    pattern = tostring(win), once = true, callback = function() range_menu = nil end,
+  })
+  api.nvim_create_autocmd("BufLeave", { buffer = buf, once = true, callback = function() vim.schedule(close) end })
+  local function draw()
+    if not alive() then return end
+    local lines = {}
+    local cursor = api.nvim_win_get_cursor(win)[1]
+    for i, entry in ipairs(entries) do
+      local selected = branches and entry.ref and entry.ref == targets[root]
+        or not branches and (active and entry.ref == active.ref or not active and i == 2)
+      lines[i] = (selected and "✓ " or "  ") .. entry.text
+    end
+    vim.bo[buf].modifiable = true
+    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    vim.bo[buf].modifiable = false
+    api.nvim_win_set_cursor(win, { math.min(cursor, #lines), 0 })
+  end
+  local function highlight()
+    if not alive() then return end
+    api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+    if branches then return end
+    local row = api.nvim_win_get_cursor(win)[1]
+    if row >= 3 then
+      api.nvim_buf_set_extmark(buf, ns, 2, 0, { end_row = row, hl_group = "Visual", hl_eol = true })
+    end
+  end
+  local function page()
+    if loading or not more or branches then return end
+    loading = true
+    git_async(root, { "git", "log", "--first-parent", "--skip=" .. #commits, "-50", "--format=%H %s",
+      commits[1] and commits[1].ref or "HEAD", "--" }, function(code, out)
+      if not alive() then return end
+      loading, more = false, code == 0 and #out == 50
+      if branches or code ~= 0 then return end
+      for _, line in ipairs(out) do
+        local ref, subject = line:match("^(%x+) (.*)$")
+        if ref then
+          local entry = { ref = ref, kind = "commit",
+            text = string.format("+%-3d %s  %s", #commits + 1, ref:sub(1, 7), vim.fn.strtrans(subject)) }
+          table.insert(commits, entry)
+          table.insert(entries, entry)
+        end
+      end
+      draw()
+      if active and active.count and active.count <= #commits and api.nvim_win_get_cursor(win)[1] == 2 then
+        api.nvim_win_set_cursor(win, { active.count + 2, 0 })
+      end
+      highlight()
+    end)
+  end
+  local function main()
+    branches = false
+    local target = targets[root]
+    local name = target and target:gsub("^refs/heads/", ""):gsub("^refs/remotes/", "") or "Choose base"
+    name = shorten_statusline_label(name, width - 14) .. " ›"
+    base_col = width - vim.fn.strdisplaywidth(name)
+    entries = {
+      { text = "Full PR" .. string.rep(" ", base_col - 9) .. name, ref = target, kind = "pr" },
+      { text = "Local changes" },
+    }
+    vim.list_extend(entries, commits)
+    draw()
+    api.nvim_win_set_cursor(win, { math.min(#entries, active and (active.count and active.count + 2 or 1) or 2), 0 })
+    highlight()
+    page()
+  end
+  local function bases()
+    branches = true
+    entries = {}
+    git_async(root, { "git", "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes" }, function(_, refs)
+      if not alive() or not branches then return end
+      entries = { { text = "‹ Back" } }
+      for _, ref in ipairs(refs) do
+        if not ref:match("/HEAD$") then
+          table.insert(entries, { text = ref:gsub("^refs/heads/", "local  "):gsub("^refs/remotes/", ""), ref = ref })
+        end
+      end
+      draw()
+      api.nvim_win_set_cursor(win, { 1, 0 })
+      highlight()
+    end)
+  end
+  local function select_row(row, col)
+    local item = entries[row]
+    if not item then return end
+    if branches then
+      if row == 1 then return main() end
+      targets[root] = item.ref
+      item.kind = "pr"
+    elseif row == 1 and (not item.ref or col > base_col) then
+      return bases()
+    end
+    close()
+    choose_range(root, item.ref and item or nil)
+  end
+  local function map(key, fn) vim.keymap.set("n", key, fn, { buffer = buf, silent = true }) end
+  map("<Esc>", close)
+  map("q", close)
+  map("<CR>", function() select_row(api.nvim_win_get_cursor(win)[1], 0) end)
+  map("<Right>", bases)
+  map("<Left>", main)
+  map("<LeftMouse>", function()
+    local pos = vim.fn.getmousepos()
+    if pos.winid ~= win then return close() end
+    select_row(pos.line, pos.wincol)
+  end)
+  map("<MouseMove>", function()
+    local pos = vim.fn.getmousepos()
+    if pos.winid == win and entries[pos.line] then api.nvim_win_set_cursor(win, { pos.line, 0 }) end
+  end)
+  api.nvim_create_autocmd({ "CursorMoved", "WinScrolled" }, {
+    buffer = buf, callback = function()
+      if not alive() then return end
+      highlight()
+      if vim.fn.line("w$", win) >= #entries - 5 then page() end
+    end,
+  })
+  if targets[root] then return main() end
+  git_async(root, { "git", "symbolic-ref", "-q", "refs/remotes/origin/HEAD" }, function(_, out)
+    if alive() and not branches then
+      targets[root] = out[1]
+      main()
+    end
+  end)
+end
+
+
 function _G.nvim_statusline_left()
   local buf = vim.api.nvim_get_current_buf()
   local filename = vim.fn.expand("%")
@@ -726,6 +967,13 @@ function _G.nvim_statusline_left()
   local width = vim.o.laststatus == 3 and vim.o.columns or vim.api.nvim_win_get_width(0)
   local flags = vim.api.nvim_eval_statusline("%h%m%r", {}).width
   local available = width - vim.api.nvim_eval_statusline("%l:%c %P", {}).width - 1
+  local selector = ""
+  if worktree ~= "" and available >= 8 then
+    local label = ranges[worktree] and ranges[worktree].label or "Local changes"
+    label = " [" .. shorten_statusline_label(label, math.min(32, available - 6)) .. " ▾]"
+    available = available - display_width(label)
+    selector = "%@v:lua.nvim_range_click@" .. label:gsub("%%", "%%%%") .. "%T"
+  end
   if file_width > available then
     if file_width > 0 and file_width - 2 <= available then
       file_counts, file_width = file_counts:sub(3), file_width - 2
@@ -770,7 +1018,7 @@ function _G.nvim_statusline_left()
   end
 
   return "%<" .. shorten_statusline_label(filename, available):gsub("%%", "%%%%")
-    .. (flags > 0 and " %h%m%r" or "") .. file_counts .. branch_segment
+    .. (flags > 0 and " %h%m%r" or "") .. file_counts .. branch_segment .. selector
 end
 
 vim.opt.laststatus = 3
@@ -783,7 +1031,7 @@ missing_file() {
   if git --literal-pathspecs ls-files --error-unmatch -- "$1" >/dev/null 2>&1; then return 0; fi
   return 4
 }
-head=$(git rev-parse --verify -q HEAD) || {
+head=$(git rev-parse --verify -q "$3") || {
   result=$?
   if [ "$result" = 1 ]; then missing_file "$@"; exit "$?"; fi
   exit "$result"
@@ -808,7 +1056,7 @@ local function read_git_baseline(worktree, path, mode, callback)
       callback(code, output)
     end
   end
-  local job = vim.fn.jobstart({ "sh", "-c", git_baseline_command, "nvim-git-baseline", path, mode }, {
+  local job = vim.fn.jobstart({ "sh", "-c", git_baseline_command, "nvim-git-baseline", path, mode, baseline(worktree) }, {
     cwd = worktree,
     stdout_buffered = true,
     on_stdout = function(_, lines)
@@ -976,6 +1224,16 @@ do
           render_signs(args.buf, state)
         end
       end, 100)
+    end,
+  })
+  api.nvim_create_autocmd("User", {
+    group = group, pattern = "GitRangeChanged",
+    callback = function(args)
+      generation = generation + 1
+      for _, win in ipairs(api.nvim_list_wins()) do
+        local buf = api.nvim_win_get_buf(win)
+        if statusline_worktree(buf) == args.data then load_signs(buf, true) end
+      end
     end,
   })
   api.nvim_create_autocmd(git_refresh_events, {
@@ -1275,6 +1533,7 @@ do
       stop_git_timer(view)
       local old_source = view.source
       view.source, view.filename, view.baseline = buf, filename, nil
+      vim.b[view.buf].git_preview_source = buf
       view.virtual, view.highlights, view.blocks, view.arrows = nil, nil, nil, nil
       update_source_decorations(old_source)
       load_preview_baseline(view)
@@ -1385,6 +1644,8 @@ do
     if button ~= "l" then return end
     if id == 5 then
       toggle_preview()
+    elseif id == 6 or id == 7 then
+      jump_block(id == 7)
     else
       local view = previews[api.nvim_get_current_tabpage()]
       if view and view.blocks then jump_block(true, view.blocks[2]) end
@@ -1394,12 +1655,34 @@ do
   local function diff_controls(win, mouse_col)
     local view = previews[api.nvim_get_current_tabpage()]
     if view and win == view.win then
-      local current, total = block_positions(view)
+      local current, total, previous, following = block_positions(view)
       local counter = "%=" .. current .. "/" .. total
+      -- Inline arrows scroll away with the changes. Keep a way to reach
+      -- the nearest blocks when the entire viewport is unchanged.
+      if total > 0 then
+        local top, bottom = vim.fn.line("w0", win), vim.fn.line("w$", win)
+        local above = current == 0 or view.blocks[current].finish < top
+        if above and (not following or following > bottom) then
+          local links, hint, width = "", nil, 0
+          local function link(row, key, arrow, help)
+            if not row then return end
+            local label = "[" .. arrow .. " " .. row .. "]"
+            local right = api.nvim_win_get_width(win) - width
+            if mouse_col and mouse_col <= right and mouse_col > right - vim.fn.strdisplaywidth(label) then
+              hint = help
+            end
+            width = width + vim.fn.strdisplaywidth(label) + 1
+            links = " %" .. key .. "@v:lua.nvim_diff_click@" .. label .. "%T" .. links
+          end
+          link(following, 7, "↓", "Next diff block (F7)")
+          link(previous, 6, "↑", "Previous diff block (F6)")
+          return counter .. links, hint
+        end
+      end
       -- A change on line one has no context row for its next button.
       if total > 1 and view.blocks[1].context == 0 and vim.fn.line("w0", win) == 1 then
         local hover = mouse_col and mouse_col > api.nvim_win_get_width(win) - 3
-        return counter .. " %7@v:lua.nvim_diff_click@[↓]%T", hover and "Next diff block (F7)" or nil
+        return counter .. " %8@v:lua.nvim_diff_click@[↓]%T", hover and "Next diff block (F7)" or nil
       end
       return counter
     end
@@ -1525,6 +1808,9 @@ do
       end
     end
   end
+  api.nvim_create_autocmd("User", {
+    group = group, pattern = "GitRangeChanged", callback = refresh_preview_baselines,
+  })
   api.nvim_create_autocmd(git_refresh_events, {
     group = group,
     callback = refresh_preview_baselines,
