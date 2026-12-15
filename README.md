@@ -9,7 +9,21 @@ My personal Neovim config in a single `init.lua`, with no third-party plugins. I
 - In diff view, use `F6` (↑) for the previous change and `F7` (↓) for the next. The counter above the diff pane starts at zero and tracks the last block start you passed. Between blocks, ↑ returns to the preceding change and ↓ jumps to the following one. Each block has clickable arrows on the blank row above it for jumping to its neighbors. Hover in normal mode to see the shortcuts.
 - `F8` toggles inline Git blame. Enabled by default, it shows the author, age and commit subject after 300 ms on a line. It follows `HEAD` in every comparison mode and labels local edits, including unsaved ones, as **Uncommitted changes**.
 
-Run `./install.sh` from this repo, then open Neovim. The script installs to `${XDG_CONFIG_HOME:-$HOME/.config}/nvim/init.lua` and asks you to move a different existing `init.lua` first. Git powers the Git features.
+## Dependencies
+
+- **Neovim** (`nvim`) with the bundled netrw explorer. No plugin manager is needed.
+- **Git** (`git`) for local comparisons, change signs, the explorer and inline blame.
+- **Optional GitHub CLI** (`gh`) for PR numbers and base branches. Run `gh auth login` to enable GitHub lookups. Local comparisons work without it.
+
+The installer uses Bash. The installer and config also use `sh` and standard Unix utilities (`dirname`, `cmp`, `mkdir`, `cp`, `head`, `mktemp`, `rm` and `env`). Tested with Neovim 0.9.5 and Git 2.43.0.
+
+## Installation
+
+On Ubuntu 24.04, install the main dependencies with `sudo apt install neovim git`. Add `gh` if you want GitHub PR details.
+
+Run `./install.sh` from this repo. It checks for missing commands before writing files. You can install missing tools in another terminal and ask the script to check again. If only `gh` is missing, you can continue without it. In non-interactive mode, missing required commands stop installation and missing `gh` produces a warning.
+
+The script copies `init.lua` to `${XDG_CONFIG_HOME:-$HOME/.config}/nvim/init.lua`. If a different config already exists, move it first. Then start Neovim with `nvim .`.
 
 ## File explorer
 
