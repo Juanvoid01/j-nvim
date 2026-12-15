@@ -1067,12 +1067,39 @@ do
     end
   end
 
+  local function highlight_preview_row(view)
+    if not view.highlights then return end
+    local row = api.nvim_win_get_cursor(view.source_win)[1]
+    if row == view.cursor_row then return end
+    -- Neovim 0.9 only displays one line highlight per row. Restore the
+    -- previous row's diff color before changing the new row's highlight.
+    local old = view.cursor_row
+    if old then
+      if view.highlights[old] then
+        api.nvim_buf_set_extmark(view.buf, marks, old - 1, 0, {
+          id = view.line_marks[old], line_hl_group = view.highlights[old],
+        })
+      else
+        api.nvim_buf_del_extmark(view.buf, marks, view.line_marks[old])
+        view.line_marks[old] = nil
+      end
+      view.cursor_row = nil
+    end
+    if row > api.nvim_buf_line_count(view.buf) then return end
+    view.line_marks[row] = api.nvim_buf_set_extmark(view.buf, marks, row - 1, 0, {
+      id = view.line_marks[row],
+      line_hl_group = view.highlights[row] and "GitPreviewCursorAdded" or "GitPreviewCursor",
+    })
+    view.cursor_row = row
+  end
+
   local function sync_preview_scroll(view)
     local source_win = view.source_win
     if not view.virtual or not source_win or not api.nvim_win_is_valid(source_win)
       or api.nvim_win_get_buf(source_win) ~= view.source then
       return
     end
+    highlight_preview_row(view)
     local source = api.nvim_win_call(source_win, vim.fn.winsaveview)
     api.nvim_win_call(view.win, function()
       local preview = vim.fn.winsaveview()
@@ -1090,8 +1117,9 @@ do
     vim.bo[view.buf].modifiable = false
     vim.bo[view.buf].modified = false
     api.nvim_buf_clear_namespace(view.buf, marks, 0, -1)
+    view.line_marks, view.cursor_row = {}, nil
     for row, group in pairs(highlights or {}) do
-      api.nvim_buf_set_extmark(view.buf, marks, row - 1, 0, { line_hl_group = group })
+      view.line_marks[row] = api.nvim_buf_set_extmark(view.buf, marks, row - 1, 0, { line_hl_group = group })
     end
     for _, block in ipairs(virtual or {}) do
       api.nvim_buf_set_extmark(view.buf, marks, block.row, 0, {
@@ -1435,6 +1463,7 @@ do
     callback = function()
       local view = previews[api.nvim_get_current_tabpage()]
       if view and view.source_win == api.nvim_get_current_win() then
+        highlight_preview_row(view)
         vim.cmd("redrawstatus")
       end
     end,
@@ -1555,6 +1584,8 @@ local function diff_highlights()
   set(0, "DiffAdd",    { bg = "#1f3a2a" })
   set(0, "DiffDelete", { bg = "#3d2327", fg = "#6b4046" })
   set(0, "GitPreviewAdded",   { bg = light and "#e7f3e8" or "#1f3a2a", fg = added_fg })
+  set(0, "GitPreviewCursor", { bg = light and "#dce8f7" or "#202d40" })
+  set(0, "GitPreviewCursorAdded", { bg = light and "#c4e7cd" or "#30583e", fg = added_fg })
   set(0, "GitPreviewRemoved", { bg = light and "#f9e8ea" or "#3d2327", fg = removed_fg })
   set(0, "GitPreviewSourceAdded",   { bg = light and "#edf6ee" or "#19261e" })
   set(0, "GitPreviewSourceRemoved", { bg = light and "#faeeee" or "#2b1d21" })
