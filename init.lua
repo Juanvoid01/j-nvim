@@ -420,26 +420,108 @@ local function netrw_git_column_format(chunks)
   return table.concat(formatted)
 end
 
+local netrw_lists = {}
+local netrw_bar = "%{%v:lua.nvim_explorer_bar()%}"
+
+function _G.nvim_explorer_bar()
+  local win = vim.api.nvim_get_current_win()
+  local counts = vim.w[win].git_counts
+  if not counts then return "" end
+  local width = vim.api.nvim_win_get_width(win)
+  local filtered = vim.w[win].git_only_changes
+  local label = filtered and "[Show all files]" or "[Only modified]"
+  local function summary(m, n, d)
+    return netrw_git_column_format({
+      { counts.M .. m, "NetrwGitModified" },
+      { counts.N .. n, "NetrwGitNew" },
+      { counts.D .. d, "NetrwGitDeleted" },
+    })
+  end
+  local digits = #tostring(counts.M) + #tostring(counts.N) + #tostring(counts.D)
+  local text = summary(" modified ", " added ", " deleted")
+  if digits + 26 + #label > width then
+    text = summary("M ", "A ", "D")
+    if digits + 6 + #label > width then label = filtered and "[Show all]" or "[Changes]" end
+    if filtered and digits + 6 + #label > width then label = "[All]" end
+    if digits + 6 + #label > width then text = "" end
+  end
+  return text .. "%=%#RangeButton#%@v:lua.nvim_explorer_toggle@" .. label .. "%T%*"
+end
+
+-- Keep the original listing until netrw rebuilds it (navigation, sorting or refresh).
+local function explorer_lines(buf, first)
+  local saved = netrw_lists[buf]
+  if saved and saved.tick == vim.api.nvim_buf_get_changedtick(buf) and saved.first == first then
+    return saved.lines
+  end
+  netrw_lists[buf] = nil
+  return vim.api.nvim_buf_get_lines(buf, first, -1, false)
+end
+
+local function set_explorer_lines(buf, win, first, lines, visible)
+  local api = vim.api
+  local wanted = visible or lines
+  if not vim.deep_equal(wanted, api.nvim_buf_get_lines(buf, first, -1, false)) then
+    local cursor = api.nvim_win_get_cursor(win)
+    local selected = api.nvim_buf_get_lines(buf, cursor[1] - 1, cursor[1], false)[1]
+    local opts = vim.bo[buf]
+    local readonly, modifiable = opts.readonly, opts.modifiable
+    opts.readonly, opts.modifiable = false, true
+    api.nvim_buf_set_lines(buf, first, -1, false, wanted)
+    opts.modified, opts.modifiable, opts.readonly = false, modifiable, readonly
+    if cursor[1] > first then
+      for i, line in ipairs(wanted) do
+        if line == selected then
+          api.nvim_win_set_cursor(win, { first + i, cursor[2] })
+          break
+        end
+      end
+    end
+  end
+  netrw_lists[buf] = visible and { lines = lines, first = first, tick = api.nvim_buf_get_changedtick(buf) } or nil
+end
+
 local function render_netrw_git(buf, worktree)
   vim.api.nvim_buf_clear_namespace(buf, netrw_git_marks, 0, -1)
   netrw_git_columns[buf] = nil
   local stats = git_diff_stats[worktree]
   local directory = netrw_directory(buf)
   local win = vim.fn.win_findbuf(buf)[1]
-  if not (stats and directory and win) then
+  if not win then return end
+  local first = math.max(0, (vim.w[win].netrw_bannercnt or 1) - 1)
+  if not (stats and directory) then
+    if vim.wo[win].winbar == netrw_bar then vim.wo[win].winbar = "" end
+    if netrw_lists[buf] then set_explorer_lines(buf, win, first, explorer_lines(buf, first)) end
     clear_netrw_git_column(win)
     return
   end
   local style = vim.w[win].netrw_liststyle or vim.g.netrw_liststyle or 0
   if style ~= 0 and style ~= 3 then
+    if vim.wo[win].winbar == netrw_bar then vim.wo[win].winbar = "" end
     clear_netrw_git_column(win)
     return
   end
 
-  local first = math.max(0, (vim.w[win].netrw_bannercnt or 1) - 1)
   local tree = style == 3
   local root = (tree and (vim.w[win].netrw_treetop or directory) or directory):gsub("/+$", "")
   local open = tree and (vim.w[win].netrw_treedict or {}) or {}
+  vim.w[win].git_counts = stats.folders[root] and stats.folders[root].counts or { M = 0, N = 0, D = 0 }
+  vim.wo[win].winbar = netrw_bar
+  -- Netrw otherwise opens the entry under the cursor after a winbar click.
+  if vim.g.netrw_mousemaps == 1 then
+    local function mouse(fallback)
+      local pos = vim.fn.getmousepos()
+      if pos.winid ~= 0 and pos.winrow == 1 and vim.wo[pos.winid].winbar ~= "" then
+        return "<LeftMouse>"
+      end
+      return fallback
+    end
+    local opts = { buffer = buf, expr = true }
+    vim.keymap.set("n", "<LeftMouse>", function() return mouse("<Plug>NetrwLeftmouse") end, opts)
+    vim.keymap.set("n", "<2-LeftMouse>", function() return mouse("<Plug>Netrw2Leftmouse") end, opts)
+  end
+  local lines = explorer_lines(buf, first)
+  local visible = vim.w[win].git_only_changes and {} or nil
   local parents = { [0] = root }
   local entries = {}
   local function add_deleted(folder, row, indent)
@@ -448,7 +530,7 @@ local function render_netrw_git(buf, worktree)
     end
   end
 
-  for row, line in ipairs(vim.api.nvim_buf_get_lines(buf, first, -1, false)) do
+  for row, line in ipairs(lines) do
     local name = line:gsub("\t -->.*$", "")
     local depth, indent = 0, ""
     if tree then
@@ -460,7 +542,7 @@ local function render_netrw_git(buf, worktree)
     end
     local parent = parents[depth]
     if parent and name ~= "./" and name ~= "../" then
-      local line_number = first + row - 1
+      local line_number = first + (visible and #visible or row - 1)
       local path = parent .. "/" .. name
       local info
       if name:sub(-1) == "/" then
@@ -479,11 +561,15 @@ local function render_netrw_git(buf, worktree)
           end
         end
       end
+      if visible and (info or (tree and depth == 0)) then table.insert(visible, line) end
       if info and info.kind ~= "D" then
         entries[#entries + 1] = { row = line_number, info = info }
       end
+    elseif visible then
+      table.insert(visible, line)
     end
   end
+  if visible or netrw_lists[buf] then set_explorer_lines(buf, win, first, lines, visible) end
   if not tree then
     -- Keep deletions near the top, below the first navigable netrw row.
     -- Virtual lines at the end can fall below the last reachable line.
@@ -540,6 +626,16 @@ local function render_netrw_git(buf, worktree)
       virt_lines_leftcol = true,
     })
   end
+end
+
+function _G.nvim_explorer_toggle(_, _, button)
+  if button ~= "l" then return end
+  local win = vim.fn.getmousepos().winid
+  if not vim.api.nvim_win_is_valid(win) or vim.wo[win].winbar ~= netrw_bar then return end
+  local buf = vim.api.nvim_win_get_buf(win)
+  vim.w[win].git_only_changes = not vim.w[win].git_only_changes
+  render_netrw_git(buf, statusline_worktree(buf))
+  vim.cmd("redrawstatus")
 end
 
 local function parse_git_diff(output, worktree)
@@ -623,11 +719,13 @@ local function netrw_folder_stats(files, worktree, tracked_folders)
     end
     while parent and #parent >= #root do
       local total = folders[parent] or {
+        counts = { M = 0, N = 0, D = 0 },
         kind = not tracked_folders[parent] and "N" or nil,
         changed = 0,
         added = 0,
         removed = 0,
       }
+      total.counts[file.kind] = total.counts[file.kind] + 1
       total.changed = total.changed + 1
       total.added = total.added + file.added
       total.removed = total.removed + file.removed
@@ -783,6 +881,7 @@ vim.api.nvim_create_autocmd("BufWinEnter", {
   group = statusline_git,
   callback = function(args)
     if vim.bo[args.buf].filetype ~= "netrw" then
+      if vim.wo.winbar == netrw_bar then vim.wo.winbar = "" end
       clear_netrw_git_column(vim.api.nvim_get_current_win())
     end
   end,
@@ -790,6 +889,7 @@ vim.api.nvim_create_autocmd("BufWinEnter", {
 vim.api.nvim_create_autocmd("BufWipeout", {
   group = statusline_git,
   callback = function(args)
+    netrw_lists[args.buf] = nil
     netrw_git_columns[args.buf] = nil
   end,
 })
