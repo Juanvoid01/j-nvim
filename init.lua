@@ -184,6 +184,7 @@ local function statusline_git_counts(added, removed)
 end
 
 -- A private index lets Git count new files without staging anything in the repository.
+local remote_targets = {}
 local ranges, requests, targets = {}, {}, {}
 local function baseline(root)
   return ranges[root] and ranges[root].base or "HEAD"
@@ -222,6 +223,8 @@ local resolve_range_command = [[
 set -e
 if [ "$1" = pr ]; then
   git merge-base HEAD "$2"
+elif [ "$1" = remote ]; then
+  git rev-parse --verify "$2^{commit}"
 else
   git merge-base --is-ancestor "$2" HEAD
   parent=$(git rev-parse --verify -q "$2^1") || {
@@ -246,7 +249,9 @@ local function choose_range(root, item, refreshing)
       return
     end
     local range = { kind = item.kind, ref = item.ref, base = out[1] }
-    if item.kind == "pr" then
+    if item.kind == "remote" then
+      range.label = "Remote → " .. item.ref:gsub("^refs/remotes/", "")
+    elseif item.kind == "pr" then
       range.label = "PR → " .. item.ref:gsub("^refs/heads/", ""):gsub("^refs/remotes/", "")
     else
       range.count = tonumber(out[2]) + 1
@@ -345,6 +350,7 @@ local function resolve_git_repository(directory, refresh, callback)
     repository.worktree, repository.waiting = worktree, nil
     if worktree ~= "" then
       if git_branches[worktree] and git_branches[worktree] ~= branch then
+        remote_targets[worktree] = nil
         publish_range(worktree, nil)
       end
       git_branches[worktree] = branch
@@ -960,9 +966,10 @@ function _G.nvim_range_click(_, _, button)
   if width < 18 or height < 3 then return end
   local buf = api.nvim_create_buf(false, true)
   vim.bo[buf].bufhidden = "wipe"
+  local row = vim.o.lines - vim.o.cmdheight - 1
+  local col = math.max(0, math.min(vim.o.columns - width - 2, vim.fn.getmousepos().screencol - math.floor(width / 2)))
   local win = api.nvim_open_win(buf, true, {
-    relative = "editor", anchor = "SW", row = vim.o.lines - vim.o.cmdheight - 1,
-    col = math.max(0, math.min(vim.o.columns - width - 2, vim.fn.getmousepos().screencol - math.floor(width / 2))),
+    relative = "editor", anchor = "SW", row = row, col = col,
     width = width, height = height, border = "rounded", style = "minimal",
     title = " Compare ", title_pos = "left",
   })
@@ -974,7 +981,9 @@ function _G.nvim_range_click(_, _, button)
   local ns = api.nvim_create_namespace("GitRangeMenu")
   local colors = api.nvim_create_namespace("GitRangeColors")
   local entries, commits, branches = {}, {}, false
-  local loading, more, base_col = false, true, 0
+  local loading, more = false, true
+  local local_row = 3
+  local upstream, remote, tip, tracking
   local active = ranges[root]
   local function alive() return range_menu == win and api.nvim_win_is_valid(win) end
   local function close()
@@ -984,14 +993,52 @@ function _G.nvim_range_click(_, _, button)
     pattern = tostring(win), once = true, callback = function() range_menu = nil end,
   })
   api.nvim_create_autocmd("BufLeave", { buffer = buf, once = true, callback = function() vim.schedule(close) end })
+  local function menu_label(text, room)
+    local limit = math.min(40, math.max(0, room))
+    if vim.fn.strdisplaywidth(text) <= limit then return text end
+    if limit <= 3 then return string.rep(".", limit) end
+    local prefix = vim.fn.strcharpart(text, 0, limit - 3)
+    while vim.fn.strdisplaywidth(prefix) > limit - 3 do
+      prefix = vim.fn.strcharpart(prefix, 0, vim.fn.strchars(prefix) - 1)
+    end
+    return prefix .. "..."
+  end
   local function draw()
     if not alive() then return end
     local lines = {}
     local cursor = api.nvim_win_get_cursor(win)[1]
     for i, entry in ipairs(entries) do
-      local selected = branches and entry.ref and entry.ref == targets[root]
-        or not branches and (active and entry.ref == active.ref or not active and i == 2)
-      lines[i] = (selected and "✓ " or "  ") .. entry.text
+      local selected
+      if branches then
+        local target = targets[root]
+        if branches == "remote" then target = remote end
+        selected = entry.ref and entry.ref == target
+      elseif active then
+        selected = entry.kind == active.kind and entry.ref == active.ref
+      else
+        selected = i == local_row
+      end
+      local label = entry.text
+      entry.marker = nil
+      if branches and entry.ref then
+        entry.marker = entry.ref == upstream and "↑ " or nil
+        local prefix = (entry.marker or "") .. (entry.local_branch and "local  " or "")
+        entry.marker_col = 0
+        label = prefix .. menu_label(label, width - 2 - vim.fn.strdisplaywidth(prefix))
+      elseif entry.kind == "commit" then
+        local room = width - 2 - #entry.prefix
+        if entry.ref == tip then
+          entry.marker = "← " .. menu_label(remote:sub(14), room - 4 - math.min(40, math.floor(room / 2)))
+          room = room - vim.fn.strdisplaywidth(entry.marker)
+        end
+        label = entry.prefix .. menu_label(entry.text, room - (entry.marker and 2 or 0))
+        if entry.marker then
+          label = label .. string.rep(" ", math.max(0, room + #entry.prefix - vim.fn.strdisplaywidth(label)))
+          entry.marker_col = #label
+          label = label .. entry.marker
+        end
+      end
+      lines[i] = (selected and "✓ " or "  ") .. label
     end
     vim.bo[buf].modifiable = true
     api.nvim_buf_set_lines(buf, 0, -1, false, lines)
@@ -1000,9 +1047,13 @@ function _G.nvim_range_click(_, _, button)
     for i, line in ipairs(lines) do
       local prefix = line:match("^✓ ") or "  "
       if prefix ~= "  " then api.nvim_buf_add_highlight(buf, colors, "RangeSelected", i-1, 0, #prefix) end
-      if not branches and i == 1 then
+      if entries[i].marker then
+        local start = #prefix + entries[i].marker_col
+        api.nvim_buf_add_highlight(buf, colors, "DiagnosticInfo", i-1, start, start + #entries[i].marker)
+      end
+      if not branches and i < local_row then
         api.nvim_buf_add_highlight(buf, colors, "RangeAccent", 0, #prefix, -1)
-      elseif not branches and i > 2 then
+      elseif not branches and i > local_row then
         api.nvim_buf_add_highlight(buf, colors, "RangeAccent", i-1, #prefix, #prefix + 4)
         api.nvim_buf_add_highlight(buf, colors, "RangeMuted", i-1, #prefix + 5, #prefix + 12)
       end
@@ -1014,8 +1065,8 @@ function _G.nvim_range_click(_, _, button)
     api.nvim_buf_clear_namespace(buf, ns, 0, -1)
     if branches then return end
     local row = api.nvim_win_get_cursor(win)[1]
-    if row > 3 then
-      api.nvim_buf_set_extmark(buf, ns, 2, 0, { end_row = row - 1, hl_group = "RangeIncluded", hl_eol = true })
+    if row > local_row + 1 then
+      api.nvim_buf_set_extmark(buf, ns, local_row, 0, { end_row = row - 1, hl_group = "RangeIncluded", hl_eol = true })
     end
   end
   local function page()
@@ -1029,49 +1080,60 @@ function _G.nvim_range_click(_, _, button)
       for _, line in ipairs(out) do
         local ref, subject = line:match("^(%x+) (.*)$")
         if ref then
-          local entry = { ref = ref, kind = "commit",
-            text = string.format("+%-3d %s  %s", #commits + 1, ref:sub(1, 7), vim.fn.strtrans(subject)) }
+          local prefix = string.format("+%-3d %s  ", #commits + 1, ref:sub(1, 7))
+          local entry = { ref = ref, kind = "commit", prefix = prefix,
+            text = vim.fn.strtrans(subject) }
           table.insert(commits, entry)
           table.insert(entries, entry)
         end
       end
       draw()
-      if active and active.count and active.count <= #commits and api.nvim_win_get_cursor(win)[1] == 2 then
-        api.nvim_win_set_cursor(win, { active.count + 2, 0 })
+      if active and active.count and active.count <= #commits and api.nvim_win_get_cursor(win)[1] == local_row then
+        api.nvim_win_set_cursor(win, { active.count + local_row, 0 })
       end
       highlight()
     end)
   end
-  local function pr_entry()
-    local target = targets[root]
+  local function target_entry(kind)
+    local target, label = remote, "Remote"
+    if kind == "pr" then
+      target = targets[root]
+      local number = pr_number(root, target)
+      label = number and width >= 28 and ("Full PR " .. number) or "Full PR"
+    elseif tracking and width >= 24 + vim.fn.strdisplaywidth(tracking) then
+      label = label .. " " .. tracking
+    end
     local name = target and target:gsub("^refs/heads/", ""):gsub("^refs/remotes/", "") or "Choose base"
-    local number = pr_number(root, target)
-    local label = number and width >= 28 and ("Full PR " .. number) or "Full PR"
-    name = shorten_statusline_label(name, width - #label - 6) .. " ›"
-    base_col = width - vim.fn.strdisplaywidth(name)
-    return { text = label .. string.rep(" ", base_col - #label - 2) .. name, ref = target, kind = "pr" }
+    local size = vim.fn.strdisplaywidth(label)
+    name = menu_label(name, width - size - 6) .. " ›"
+    local col = width - vim.fn.strdisplaywidth(name)
+    return { text = label .. string.rep(" ", col - size - 2) .. name, ref = target, kind = kind, col = col }
   end
   local function main()
     branches = false
-    entries = {
-      pr_entry(),
-      { text = "Local changes" },
-    }
+    entries = { target_entry("pr"), target_entry("remote"), { text = "Local changes" } }
     vim.list_extend(entries, commits)
     draw()
-    api.nvim_win_set_cursor(win, { math.min(#entries, active and (active.count and active.count + 2 or 1) or 2), 0 })
+    local row = local_row
+    if active then
+      row = active.count and active.count + local_row or (active.kind == "remote" and 2 or 1)
+    end
+    api.nvim_win_set_cursor(win, { math.min(#entries, row), 0 })
     highlight()
     page()
   end
-  local function bases()
-    branches = true
+  local function bases(kind)
+    branches = kind
     entries = {}
-    git_async(root, { "git", "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes" }, function(_, refs)
-      if not alive() or not branches then return end
+    local args = { "git", "for-each-ref", "--format=%(refname)", "refs/remotes" }
+    if kind == "pr" then table.insert(args, "refs/heads") end
+    git_async(root, args, function(_, refs)
+      if not alive() or branches ~= kind then return end
       entries = { { text = "‹ Back" } }
       for _, ref in ipairs(refs) do
         if not ref:match("/HEAD$") then
-          table.insert(entries, { text = ref:gsub("^refs/heads/", "local  "):gsub("^refs/remotes/", ""), ref = ref })
+          table.insert(entries, { text = ref:gsub("^refs/heads/", ""):gsub("^refs/remotes/", ""),
+            local_branch = ref:match("^refs/heads/"), ref = ref })
         end
       end
       draw()
@@ -1084,10 +1146,14 @@ function _G.nvim_range_click(_, _, button)
     if not item then return end
     if branches then
       if row == 1 then return main() end
-      targets[root] = item.ref
-      item.kind = "pr"
-    elseif row == 1 and (not item.ref or col > base_col) then
-      return bases()
+      if branches == "remote" then
+        remote_targets[root] = item.ref ~= upstream and item.ref or nil
+      else
+        targets[root] = item.ref
+      end
+      item.kind = branches
+    elseif item.col and (not item.ref or col > item.col) then
+      return bases(item.kind)
     end
     close()
     choose_range(root, item.ref and item or nil)
@@ -1096,8 +1162,10 @@ function _G.nvim_range_click(_, _, button)
   map("<Esc>", close)
   map("q", close)
   map("<CR>", function() select_row(api.nvim_win_get_cursor(win)[1], 0) end)
-  map("<Right>", bases)
-  map("<Left>", main)
+  map("<Right>", function()
+    if not branches and entries[1] then bases(api.nvim_win_get_cursor(win)[1] == 2 and "remote" or "pr") end
+  end)
+  map("<Left>", function() if branches then main() end end)
   map("<LeftMouse>", function()
     local pos = vim.fn.getmousepos()
     if pos.winid ~= win then return close() end
@@ -1116,17 +1184,45 @@ function _G.nvim_range_click(_, _, button)
   })
   lookup_pr(root, function()
     if alive() and not branches and entries[1] then
-      entries[1] = pr_entry()
+      entries[1] = target_entry("pr")
       draw()
       highlight()
     end
   end)
-  if targets[root] then return main() end
-  git_async(root, { "git", "symbolic-ref", "-q", "refs/remotes/origin/HEAD" }, function(_, out)
-    if alive() and not branches then
-      targets[root] = out[1]
-      main()
+  git_async(root, { "sh", "-c", [[
+    git symbolic-ref -q refs/remotes/origin/HEAD || echo
+    git rev-parse --symbolic-full-name --verify -q '@{upstream}' || echo
+  ]] }, function(_, refs)
+    if not alive() or branches then return end
+    targets[root] = targets[root] or (refs[1] ~= "" and refs[1] or nil)
+    upstream = refs[2] and refs[2]:match("^refs/remotes/.+")
+    remote = remote_targets[root] or upstream
+    if remote then
+      -- Selection, commit prefix, subject, gap and arrow precede the remote name.
+      local needed = 2 + 14 + 40 + 2 + 2 + vim.fn.strdisplaywidth(menu_label(remote:sub(14), 40))
+      if needed > width then
+        width = math.min(needed, vim.o.columns - 2)
+        api.nvim_win_set_config(win, { relative = "editor", row = row, anchor = "SW",
+          col = math.min(col, vim.o.columns - width - 2), width = width })
+      end
     end
+    main()
+    if not remote then return end
+    git_async(root, { "sh", "-c", [[
+      tip=$(git rev-parse --verify -q "$1^{commit}") || exit 1
+      echo "$tip"
+      git rev-list --left-right --count "HEAD...$tip"
+    ]], "git-remote", remote }, function(_, out)
+      if not alive() then return end
+      tip = out[1]
+      local ahead, behind = (out[2] or ""):match("(%d+)%s+(%d+)")
+      if ahead then tracking = "↑" .. ahead .. " ↓" .. behind end
+      if not branches then
+        entries[2] = target_entry("remote")
+        draw()
+        highlight()
+      end
+    end)
   end)
 end
 

@@ -38,6 +38,7 @@ Click **Local changes ▾** in the statusline to choose the comparison for this 
 When GitHub CLI (`gh`) is available, opening the menu checks for an open PR in the background. A matching branch and base show the PR number in the menu and the active PR button. Results are cached for one minute. Comparisons still use local Git refs and work offline.
 
 - **Full PR** compares against the merge base of HEAD and the target branch. Click the branch name on the right or press → to choose a different target. The default comes from the local `origin/HEAD` ref. If it's missing, pick a branch. No fetch or GitHub login is required.
+- **Remote** compares directly against the last locally known remote tip, including local edits. It defaults to the current branch’s upstream. Click the remote name or press → on this row to choose another remote independently of Full PR. The branch lists mark the upstream with ↑. The menu shows commits ahead (↑) and behind (↓) when space allows and marks the exact remote commit with ← when it appears in the first-parent history. Selecting that commit with +N includes the commit itself. Use Remote to exclude it. If you’re behind, remote-only changes appear reversed. Fetch separately to update remote refs.
 - **Local changes** compares against HEAD, including staged, unstaged and non-ignored untracked files.
 - **+N** includes the selected commit, all newer commits and local changes. The list follows first parents, newest first. Selecting +2 compares against the parent of the second commit. New commits extend the range.
 
