@@ -25,6 +25,12 @@ Run `./install.sh` from this repo. It checks for missing commands before writing
 
 The script copies `init.lua` to `${XDG_CONFIG_HOME:-$HOME/.config}/nvim/init.lua`. If a different config already exists, move it first. Then start Neovim with `nvim .`.
 
+## Reading text and Markdown
+
+Plain `.txt` files and Markdown files wrap at word boundaries without adding line breaks to the file. Continuation lines keep their indentation and start with `↪`. Neovim keeps five lines of context around the cursor when space allows.
+
+In Normal and Visual modes, `j` and `k` move by screen line. Counts such as `5j` still move by file line.
+
 ## File explorer
 
 When you start with `nvim .`, press Enter or click a file to open it on the right. The explorer stays on the left and reuses the editor pane for later selections. Press `F2` to hide or reopen it.

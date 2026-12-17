@@ -7,8 +7,49 @@ vim.keymap.set({'n', 'i', 'v'}, '<F3>', function()
 	vim.opt.relativenumber = not vim.opt.relativenumber:get()
 end,  { desc = "Toggle absolute/relative line number" })
 
+-- Wrap prose on screen without reflowing the file.
+do
+  local api = vim.api
+  local group = api.nvim_create_augroup("ReadingDefaults", { clear = true })
+  api.nvim_create_autocmd({ "BufWinEnter", "BufFilePost", "FileType", "WinEnter" }, {
+    group = group,
+    callback = function(args)
+      if args.buf ~= api.nvim_get_current_buf() then return end
+      local editor = vim.bo.buftype == "" and api.nvim_win_get_config(0).relative == ""
+        and not vim.wo.previewwindow
+      local ext = vim.fn.expand("%:e"):lower()
+      local reading = editor and (ext == "txt" or ext == "md" or vim.bo.filetype == "markdown")
+      -- scrolloff belongs to the window and survives buffer switches.
+      if reading then
+        vim.w.saved_reading_scrolloff = vim.w.saved_reading_scrolloff or vim.opt_local.scrolloff:get()
+        vim.opt_local.scrolloff = 5
+      elseif vim.w.saved_reading_scrolloff then
+        vim.opt_local.scrolloff = vim.w.saved_reading_scrolloff
+        vim.w.saved_reading_scrolloff = nil
+      end
+      if args.event == "WinEnter" or (not reading and not vim.b.reading_defaults) then return end
 
+      local opt = vim.opt_local
+      opt.wrap = reading
+      opt.linebreak = reading
+      opt.breakindent = reading
+      opt.showbreak = reading and "↪ " or ""
 
+      if reading and not vim.b.reading_defaults then
+        for _, key in ipairs({ "j", "k" }) do
+          vim.keymap.set({ "n", "x" }, key, function()
+            return vim.v.count == 0 and vim.wo.wrap and "g" .. key or key
+          end, { buffer = args.buf, expr = true, silent = true })
+        end
+      elseif not reading then
+        for _, key in ipairs({ "j", "k" }) do
+          vim.keymap.del({ "n", "x" }, key, { buffer = args.buf })
+        end
+      end
+      vim.b.reading_defaults = reading
+    end,
+  })
+end
 
 vim.g.netrw_banner = 0
 vim.g.netrw_winsize = 22
