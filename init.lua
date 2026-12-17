@@ -1754,7 +1754,7 @@ do
     if #windows == 1 then
       for _, view in pairs(previews) do
         if view.source == buf and view.source_win == windows[1] then
-          padding = view.virtual
+          padding = view.padding
           highlights = view.highlights
           width = api.nvim_win_get_width(view.source_win)
           break
@@ -1830,10 +1830,78 @@ do
     local source = api.nvim_win_call(source_win, vim.fn.winsaveview)
     api.nvim_win_call(view.win, function()
       local preview = vim.fn.winsaveview()
-      if preview.topline ~= source.topline or preview.topfill ~= source.topfill or preview.lnum ~= source.lnum then
-        vim.fn.winrestview({ topline = source.topline, topfill = source.topfill, lnum = source.lnum })
+      if preview.topline ~= source.topline or preview.topfill ~= source.topfill or preview.lnum ~= source.lnum
+        or preview.skipcol ~= source.skipcol then
+        vim.fn.winrestview({ topline = source.topline, topfill = source.topfill, lnum = source.lnum, skipcol = source.skipcol })
       end
     end)
+  end
+
+  local function text_width(win)
+    return math.max(1, api.nvim_win_get_width(win) - vim.fn.getwininfo(win)[1].textoff)
+  end
+
+  -- virtcol includes the cells used by linebreak, showbreak and breakindent.
+  -- Measure the last character, since the cursor after it can wrap again.
+  local function heights(win, lines, width)
+    return api.nvim_win_call(win, function()
+      local result = {}
+      for row, line in ipairs(lines) do
+        result[row] = 1
+        if line ~= "" then
+          result[row] = math.max(1, math.ceil(vim.fn.virtcol({ row, #line }) / width))
+        end
+      end
+      return result
+    end)
+  end
+
+  -- Virtual lines clip at the window edge. Split removed text at display
+  -- cell boundaries, preferring whitespace and keeping combining marks.
+  local function wrap_removed(block, width)
+    local wrapped = {}
+    for _, chunks in ipairs(block.lines) do
+      local text, group = unpack(chunks[1])
+      local chars = vim.fn.split(text, [[\zs]])
+      local first, prefix = 1, ""
+      while first <= #chars do
+        local cells, last, space = vim.fn.strdisplaywidth(prefix), first - 1, nil
+        for i = first, #chars do
+          local size = vim.fn.strdisplaywidth(chars[i], cells)
+          if cells + size > width and i > first then break end
+          cells, last = cells + size, i
+          if chars[i]:match("%s") and cells > 2 then space = i end
+        end
+        if last < #chars and space then last = space end
+        local part = prefix .. table.concat(chars, "", first, last)
+        wrapped[#wrapped + 1] = { { part, group } }
+        first, prefix = last + 1, width >= 4 and "↪ " or ""
+      end
+    end
+    block.lines = wrapped
+  end
+
+  local function align_rows(view, lines, virtual)
+    local source, preview = view.source_win, view.win
+    local opts, other = vim.wo[source], vim.wo[preview]
+    other.wrap = opts.wrap
+    if not opts.wrap then return virtual end
+    other.linebreak, other.breakindent, other.showbreak = opts.linebreak, opts.breakindent, opts.showbreak
+    local width = text_width(preview)
+    for _, block in ipairs(virtual) do wrap_removed(block, width) end
+    local padding = vim.list_extend({}, virtual)
+    local original = heights(source, api.nvim_buf_get_lines(view.source, 0, -1, false), text_width(source))
+    local added = heights(preview, lines, width)
+    for row = 1, #lines do
+      local delta = (original[row] or 1) - (added[row] or 1)
+      if delta ~= 0 then
+        local target = delta > 0 and virtual or padding
+        local blank = {}
+        for i = 1, math.abs(delta) do blank[i] = { { "" } } end
+        target[#target + 1] = { row = row - 1, above = false, lines = blank }
+      end
+    end
+    return padding
   end
 
   local function set_preview(view, lines, highlights, virtual, blocks)
@@ -1848,6 +1916,7 @@ do
     for row, group in pairs(highlights or {}) do
       view.line_marks[row] = api.nvim_buf_set_extmark(view.buf, marks, row - 1, 0, { line_hl_group = group })
     end
+    view.padding = virtual and align_rows(view, lines, virtual) or nil
     for _, block in ipairs(virtual or {}) do
       api.nvim_buf_set_extmark(view.buf, marks, block.row, 0, {
         virt_lines = block.lines,
@@ -1879,6 +1948,7 @@ do
       return
     end
     if view.message then
+      view.opening = nil
       set_preview(view, { view.message })
       return
     end
@@ -1886,6 +1956,8 @@ do
       return
     end
 
+    local opening = view.opening
+    view.opening = nil
     local hunks, before, after, current = git_buffer_diff(view.source, view.baseline)
     if not hunks then
       set_preview(view, { "No text diff for binary files." })
@@ -1930,6 +2002,13 @@ do
       end
     end
     set_preview(view, lines, highlights, virtual, blocks)
+    if opening and opening == view.source then
+      api.nvim_win_call(view.source_win, function()
+        api.nvim_win_set_cursor(view.source_win, { blocks[1].start, 0 })
+        vim.cmd("normal! zvzz")
+      end)
+      sync_preview_scroll(view)
+    end
   end
 
   local function stop_preview_job(view)
@@ -2003,7 +2082,7 @@ do
       local old_source = view.source
       view.source, view.filename, view.baseline = buf, filename, nil
       vim.b[view.buf].git_preview_source = buf
-      view.virtual, view.highlights, view.blocks, view.arrows = nil, nil, nil, nil
+      view.virtual, view.padding, view.highlights, view.blocks, view.arrows = nil, nil, nil, nil, nil
       update_source_decorations(old_source)
       load_preview_baseline(view)
     else
@@ -2049,7 +2128,7 @@ do
     opts.signcolumn, opts.foldcolumn, opts.statuscolumn = "no", "0", ""
     opts.cursorline, opts.cursorcolumn, opts.winfixwidth = false, false, true
 
-    view = { tab = tab, win = preview_win, buf = buf, original_winfixwidth = original_winfixwidth }
+    view = { opening = api.nvim_win_get_buf(win), tab = tab, win = preview_win, buf = buf, original_winfixwidth = original_winfixwidth }
     previews[tab] = view
     update_bar(preview_win)
     api.nvim_set_current_win(win)
@@ -2254,7 +2333,10 @@ do
     group = group,
     callback = function()
       local view = previews[api.nvim_get_current_tabpage()]
-      if view then
+      if view and view.virtual and api.nvim_win_is_valid(view.source_win)
+        and api.nvim_win_get_buf(view.source_win) == view.source and vim.wo[view.source_win].wrap then
+        render_preview(view)
+      elseif view then
         update_source_decorations(view.source)
       end
     end,

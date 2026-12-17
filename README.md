@@ -6,7 +6,7 @@ My personal Neovim config in a single `init.lua`, with no third-party plugins. I
 - `F3` toggles relative line numbers.
 - `F4` toggles the terminal.
 - `F5` or the **Diff** button at the top right of the code pane toggles the live Git diff.
-- In diff view, use `F6` (↑) for the previous change and `F7` (↓) for the next. The counter above the diff pane starts at zero and tracks the last block start you passed. Between blocks, ↑ returns to the preceding change and ↓ jumps to the following one. Each block has clickable arrows on the blank row above it for jumping to its neighbors. Hover in normal mode to see the shortcuts.
+- In diff view, use `F6` (↑) for the previous change and `F7` (↓) for the next. Opening Diff centers the first change in the editor. The counter shows the last block you reached and reads zero above the first change. Between blocks, ↑ returns to the preceding change and ↓ jumps to the following one. Each block has clickable arrows on the blank row above it for jumping to its neighbors. Hover in normal mode to see the shortcuts.
 - `F8` toggles inline Git blame. Enabled by default, it shows the author, age and commit subject after 300 ms on a line. It follows `HEAD` in every comparison mode and labels local edits, including unsaved ones, as **Uncommitted changes**.
 
 ## Dependencies
@@ -27,7 +27,7 @@ The script copies `init.lua` to `${XDG_CONFIG_HOME:-$HOME/.config}/nvim/init.lua
 
 ## Reading text and Markdown
 
-Plain `.txt` files and Markdown files wrap at word boundaries without adding line breaks to the file. Continuation lines keep their indentation and start with `↪`. Neovim keeps five lines of context around the cursor when space allows.
+Plain `.txt` files and Markdown files wrap at word boundaries without adding line breaks to the file. Continuation lines keep their indentation and start with `↪`. Neovim keeps five lines of context around the cursor when space allows. Diff wraps text to each pane’s width and adds blank screen rows to keep changes aligned without editing the file.
 
 In Normal and Visual modes, `j` and `k` move by screen line. Counts such as `5j` still move by file line.
 
