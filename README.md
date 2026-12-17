@@ -49,3 +49,14 @@ When GitHub CLI (`gh`) is available, opening the menu checks for an open PR in t
 - **+N** includes the selected commit, all newer commits and local changes. The list follows first parents, newest first. Selecting +2 compares against the parent of the second commit. New commits extend the range.
 
 All modes show net changes. The statusline and explorer use files on disk. Gutter signs and the F5 preview also reflect unsaved edits. Selections reset to Local changes when switching branches or restarting Neovim.
+
+## Find and replace
+
+Press **Ctrl+F** or click **🔍** beside **Diff** to open the right sidebar. A single-line Visual selection fills the search field. Hover over buttons for descriptions in the command area.
+
+- Type a literal query. **Aa** toggles case sensitivity and **ab** toggles whole words.
+- Use **↑** and **↓** or Shift+Enter and Enter to cycle through matches in the open file.
+- Press **Tab** to expand Replace and switch fields. Enter in the replacement field replaces one match. Leave the field empty to delete matches. **Replace All** in file mode makes one undoable edit.
+- Click **📁** to search the explorer directory recursively. With the explorer hidden, search uses its last directory or the working directory. Click a result to open it at the first match. The scan includes ignored files and skips binary files, symlinks and Git metadata.
+- In folder mode **Replace All** opens a review. Click file headings to collapse or expand changes. **Confirm Replace All** writes clean files to disk. Buffers with unsaved edits stay unsaved. Changes are applied per file, so a write failure can leave other files updated.
+- Press **Esc** in the sidebar to cancel a review or close search.

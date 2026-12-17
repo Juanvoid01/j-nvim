@@ -1724,6 +1724,7 @@ do
   end, { desc = "Toggle inline Git blame" })
 end
 
+local search_mouse, search_hint
 -- Live Git diff for the active file.
 do
   local api = vim.api
@@ -2159,7 +2160,9 @@ do
     if mouse_col and mouse_col > api.nvim_win_get_width(win) - #label then
       hint = view and "Close Git diff (F5)" or "Open Git diff (F5)"
     end
-    return "%=%5@v:lua.nvim_diff_click@" .. label .. "%T", hint
+    local icon = "[🔍]"
+    if mouse_col and not hint and mouse_col > api.nvim_win_get_width(win) - #label - 1 - vim.fn.strdisplaywidth(icon) then hint = "Search and replace (Ctrl+F)" end
+    return "%=%1@v:lua.nvim_find_click@" .. icon .. "%T %5@v:lua.nvim_diff_click@" .. label .. "%T", hint
   end
 
   function _G.nvim_diff_bar()
@@ -2178,6 +2181,7 @@ do
 
   vim.keymap.set("n", "<LeftMouse>", function()
     local pos = vim.fn.getmousepos()
+    if search_mouse and search_mouse(pos) then return "" end
     if pos.winid == vim.t.nvim_sidebar_win and pos.winrow > 1 then
       return explorer_selection(pos) or "<LeftMouse>"
     end
@@ -2192,7 +2196,7 @@ do
     local last_hint
     vim.keymap.set("n", "<MouseMove>", function()
       local pos = vim.fn.getmousepos()
-      local hint
+      local hint = search_hint and search_hint(pos)
       if pos.winid ~= 0 and pos.winrow == 1 and vim.wo[pos.winid].winbar == bar then
         hint = select(2, diff_controls(pos.winid, pos.wincol))
       else
@@ -2360,3 +2364,431 @@ local function diff_highlights()
 end
 diff_highlights()
 vim.api.nvim_create_autocmd("ColorScheme", { callback = diff_highlights })
+
+-- Search sidebar. Keep results and controls separate from the two editable rows.
+do
+  local a, fn = vim.api, vim.fn
+  local state, last
+  a.nvim_create_autocmd({"BufWinEnter","FileType","BufWinLeave"}, {
+    callback=function(ev)
+      local dir = netrw_directory(ev.buf)
+      if dir and not dir:find("://",1,true) then vim.t.search_root = dir end
+    end
+  })
+  local function directory()
+    local w = vim.t.nvim_sidebar_win
+    if w and a.nvim_win_is_valid(w) then
+      vim.t.search_root = netrw_directory(a.nvim_win_get_buf(w)) or vim.t.search_root
+    end
+    return vim.t.search_root or fn.getcwd()
+  end
+
+  local function snapshot(path)
+    local b = fn.bufnr(path)
+    if b > 0 and a.nvim_buf_is_loaded(b) and a.nvim_buf_get_name(b) == path then
+      return a.nvim_buf_get_lines(b, 0, -1, false), b
+    end
+    -- Reject common binary formats before reading the entire file.
+    local handle = io.open(path,"rb")
+    if not handle then return end
+    local prefix = handle:read(8192)
+    handle:close()
+    if not prefix or prefix:find("\0",1,true) then return end
+    local ok, lines = pcall(fn.readfile, path)
+    if not ok then return end
+    for _, line in ipairs(lines) do
+      if line:find("\n", 1, true) then return end
+    end
+    return lines
+  end
+
+  local function open(win, seed)
+    if state then
+      if a.nvim_win_is_valid(state.win) then
+        if state.review then a.nvim_set_current_win(state.win); return end
+        a.nvim_set_current_win(state.win)
+        a.nvim_win_set_cursor(state.win, {2, 0})
+        vim.cmd("startinsert!")
+        return
+      end
+    end
+    if not win or not a.nvim_win_is_valid(win) or vim.bo[a.nvim_win_get_buf(win)].buftype ~= "" then return end
+    a.nvim_set_current_win(win)
+    local s = { source = win, query = seed or last or "", replacement = "", files = {}, matches = {}, index = 0 }
+    state = s
+    vim.cmd("botright " .. math.max(32, math.floor(vim.o.columns * .3)) .. "vnew")
+    s.win, s.buf = a.nvim_get_current_win(), a.nvim_get_current_buf()
+    local b, w = s.buf, s.win
+    local bo, wo = vim.bo[b], vim.wo[w]
+    bo.buftype, bo.bufhidden, bo.swapfile, bo.undolevels = "nofile", "wipe", false, -1
+    wo.number, wo.relativenumber, wo.wrap, wo.winfixwidth = false, false, false, true
+    wo.signcolumn, wo.winbar, wo.cursorline = "no", "", false
+    local ns = a.nvim_create_namespace("FindPanel")
+    local render, refresh, apply, visit
+    local function clear()
+      for _, id in ipairs(s.ids or {}) do pcall(fn.matchdelete, id, win) end
+      s.ids = {}
+    end
+    local function close()
+      if state ~= s then return end
+      search_mouse,search_hint=nil,nil
+      state, last = nil, s.query
+      clear()
+      if a.nvim_win_is_valid(w) then a.nvim_win_close(w, true) end
+      if a.nvim_win_is_valid(win) then a.nvim_set_current_win(win) end
+    end
+    local function positions(lines)
+      local hits = {}
+      if not s.pattern then return hits end
+      for i,line in ipairs(lines) do
+        local start = 0
+        while start < #line do
+          local _, left, right = unpack(fn.matchstrpos(line, s.pattern, start))
+          if left < 0 or right <= left then break end
+          hits[#hits+1] = {i, left+1, right-left}
+          start = right
+        end
+      end
+      return hits
+    end
+    local function show(index)
+      clear()
+      local n = #s.matches
+      s.index = n == 0 and 0 or (index-1)%n+1
+      if n == 0 then return end
+      local hit = s.matches[s.index]
+      s.ids = {
+        fn.matchadd("Search", s.pattern, 11, -1, {window=win}),
+        fn.matchaddpos("IncSearch", {hit}, 12, -1, {window=win})
+      }
+      a.nvim_win_set_cursor(win, {hit[1],hit[2]-1})
+      a.nvim_win_call(win, function() vim.cmd("normal! zv") end)
+    end
+    local function collect(path, lines)
+      local hits = positions(lines)
+      if #hits > 0 then
+        s.files[#s.files+1] = {path=path, lines=lines, hits=hits}
+        s.total = s.total + #hits
+      end
+    end
+    local function current()
+      s.target = a.nvim_win_get_buf(win)
+      s.lines = a.nvim_buf_get_lines(s.target,0,-1,false)
+      s.matches = positions(s.lines)
+      show(1)
+    end
+    refresh = function()
+      if state ~= s or not a.nvim_win_is_valid(win) then return end
+      s.review, s.busy = nil, false
+      s.files, s.total, s.root = {}, 0, directory()
+      local files = s.files
+      local q = s.query
+      s.pattern = q ~= "" and ((s.case and [[\C]] or [[\c]]) .. [[\V]] ..
+        (s.word and [[\<]] or "") .. fn.escape(q, "\\") .. (s.word and [[\>]] or "")) or nil
+      current()
+      if s.folder and s.pattern then
+        s.busy = true
+        local queue, iter = {s.root}
+        local function batch()
+          if state ~= s or files ~= s.files then return end
+          for _ = 1,32 do
+            if not iter then
+              local dir = table.remove(queue)
+              if not dir then
+                table.sort(files,function(x,y) return x.path < y.path end)
+                s.busy = false
+                render()
+                return
+              end
+              iter = vim.fs.dir(dir)
+              s.dir = dir
+            end
+            local name, kind = iter()
+            if not name then iter = nil
+            elseif name ~= ".git" then
+              local path = vim.fs.normalize(s.dir .. "/" .. name)
+              if kind == "directory" then queue[#queue+1] = path
+              elseif kind == "file" then
+                local lines = snapshot(path)
+                if lines then collect(path,lines) end
+              end
+            end
+          end
+          vim.schedule(batch)
+        end
+        vim.defer_fn(batch,150)
+      end
+      render()
+    end
+    local function changed(file)
+      local lines = vim.list_extend({},file.lines)
+      for i=#file.hits,1,-1 do
+        local row,col,len = unpack(file.hits[i])
+        local line = lines[row]
+        lines[row] = line:sub(1,col-1) .. s.replacement .. line:sub(col+len)
+      end
+      return lines
+    end
+    local function edit(buf,file)
+      if not vim.bo[buf].modifiable or vim.bo[buf].readonly then error("Read only") end
+      if not vim.deep_equal(file.lines,a.nvim_buf_get_lines(buf,0,-1,false)) then error("Changed") end
+      local first, final = file.hits[1][1], file.hits[#file.hits][1]
+      a.nvim_buf_set_lines(buf,first-1,final,false,vim.list_slice(changed(file),first,final))
+    end
+    apply = function(all, confirmed)
+      if all and s.folder then
+        if s.busy or s.total == 0 then return end
+        if not confirmed then
+          vim.cmd("stopinsert")
+          s.review = true
+          render()
+          a.nvim_win_set_cursor(w,{1,0})
+          return
+        end
+        if not s.review or directory() ~= s.root then refresh(); return end
+        for _,file in ipairs(s.files) do
+          local lines, buf = snapshot(file.path)
+          local stale = false
+          if buf and not vim.bo[buf].modified then
+            local ok, disk = pcall(fn.readfile,file.path)
+            stale = not ok or not vim.deep_equal(disk,file.lines)
+          end
+          if stale or not vim.deep_equal(lines,file.lines) then
+            refresh()
+            vim.notify("Files changed. Review replacements again.")
+            return
+          end
+        end
+        local failed = {}
+        s.applying = true
+        for _,file in ipairs(s.files) do
+          local ok,err = pcall(function()
+            local buf = fn.bufadd(file.path)
+            fn.bufload(buf)
+            local dirty = vim.bo[buf].modified
+            if not dirty and fn.filewritable(file.path) ~= 1 then error("Read only") end
+            edit(buf,file)
+            if not dirty then a.nvim_buf_call(buf,function() vim.cmd("silent write") end) end
+          end)
+          if not ok then failed[#failed+1] = file.path .. " " .. tostring(err) end
+        end
+        s.applying = false
+        refresh()
+        if #failed > 0 then vim.notify(table.concat(failed,"\n"),vim.log.levels.ERROR) end
+      elseif s.index > 0 then
+        local hit = s.matches[s.index]
+        local ok,err = pcall(edit,s.target,{lines=s.lines,hits=all and s.matches or {hit}})
+        refresh()
+        if not ok then vim.notify(tostring(err)); return end
+        if not all then
+          for i,h in ipairs(s.matches) do
+            if h[1]>hit[1] or h[1]==hit[1] and h[2]>=hit[2]+#s.replacement then show(i); break end
+          end
+          render()
+        end
+      end
+    end
+    visit = function(file)
+      vim.cmd("stopinsert")
+      a.nvim_set_current_win(win)
+      local ok = pcall(vim.cmd,"hide edit " .. fn.fnameescape(file.path))
+      if ok then current(); render() end
+    end
+    local function step(delta)
+      show(s.index+delta)
+      render()
+    end
+    local function focus(row)
+      a.nvim_win_set_cursor(w,{row,0})
+      vim.cmd("startinsert!")
+    end
+    render = function()
+      if state ~= s or not a.nvim_win_is_valid(w) then return end
+      local lines,buttons,colors = {},{},{}
+      local function row(label,color)
+        lines[#lines+1] = label or ""
+        if color then colors[#lines] = color end
+      end
+      local function button(label,hint,action,active)
+        local i = #lines
+        local start = #lines[i]
+        lines[i] = lines[i] .. label .. " "
+        buttons[#buttons+1] = {i,start,start+#label,hint,action,active}
+      end
+      if s.review then
+        row("Review "..s.total.." changes in "..#s.files.." files","Title")
+        row()
+        button("[Cancel]","Cancel review (Esc)",function() s.review=nil; render(); focus(2) end)
+        button("[Confirm Replace All]","Apply reviewed changes",function() apply(true,true) end)
+        row("- "..s.query,"DiffDelete")
+        row("+ "..s.replacement,"DiffAdd")
+        wo.wrap = true
+        for _,file in ipairs(s.files) do
+          row()
+          button((file.fold and "▸ " or "▾ ")..file.path:sub(#s.root+2),"Toggle preview",function()
+            file.fold = not file.fold; render()
+          end)
+          if not file.fold then
+            local after = changed(file)
+            for i,line in ipairs(file.lines) do
+              if line ~= after[i] then row("- "..line,"DiffDelete"); row("+ "..after[i],"DiffAdd") end
+            end
+          end
+        end
+      else
+        wo.wrap = false
+        row()
+        button("[×]","Close search (Esc)",close)
+        button("Find","Edit search (Ctrl+F)",function() focus(2) end)
+        row(s.query,"Visual")
+        row()
+        local function toggle(key,label,hint)
+          button(label,hint,function() s[key]=not s[key]; refresh() end,s[key])
+        end
+        toggle("case","[Aa]","Match case")
+        toggle("word","[ab]","Match whole word")
+        toggle("folder","[📁]","Search explorer folder recursively")
+        row(s.index.."/"..#s.matches.." ")
+        button("[↑]","Previous match (Up)",function() step(-1) end)
+        button("[↓]","Next match (Down)",function() step(1) end)
+        row()
+        button(s.expand and "▾ Replace" or "▸ Replace","Toggle replacement field (Tab)",function()
+          s.expand=not s.expand; render(); focus(s.expand and 6 or 2)
+        end)
+        if s.expand then
+          row(s.replacement,"Visual")
+          row()
+          button("[Replace]","Replace current match (Enter)",function() apply(false) end)
+          button("[Replace All]",s.folder and "Review all folder replacements" or "Replace all in file",function() apply(true) end)
+        end
+        if s.folder then
+          row(fn.fnamemodify(s.root,":~"),"Directory")
+          row(s.busy and "Searching…" or s.total.." matches in "..#s.files.." files","Title")
+          if not s.busy then
+            for _,file in ipairs(s.files) do
+              row()
+              button(#file.hits.."  "..file.path:sub(#s.root+2),file.path,function() visit(file) end,
+                file.path == a.nvim_buf_get_name(s.target))
+            end
+          end
+        end
+      end
+      s.buttons,s.rows = buttons,lines
+      bo.modifiable=true
+      local cursor = a.nvim_win_get_cursor(w)
+      if not vim.deep_equal(lines,a.nvim_buf_get_lines(b,0,-1,false)) then
+        a.nvim_buf_set_lines(b,0,-1,false,lines)
+        if cursor[1]<=#lines then a.nvim_win_set_cursor(w,cursor) end
+      end
+      bo.modifiable=not s.review
+      a.nvim_buf_clear_namespace(b,ns,0,-1)
+      for i,color in pairs(colors) do
+        a.nvim_buf_set_extmark(b,ns,i-1,0,{line_hl_group=color})
+      end
+      for _,item in ipairs(buttons) do
+        a.nvim_buf_add_highlight(b,ns,item[6] and "IncSearch" or "Directory",item[1]-1,item[2],item[3])
+      end
+    end
+    local function control(row,col)
+      for _,item in ipairs(s.buttons) do
+        if item[1]==row and col>=item[2] and col<item[3] then return item end
+      end
+    end
+    local function sync()
+      if state~=s or s.review then return end
+      local lines = a.nvim_buf_get_lines(b,0,-1,false)
+      if vim.deep_equal(lines,s.rows) then return end
+      if #lines ~= #s.rows then render(); return end
+      if s.expand then s.replacement = lines[6] end
+      if s.query ~= lines[2] then s.query=lines[2]; refresh() else render() end
+    end
+    local function map(key,action,expr)
+      vim.keymap.set({"n","i"},key,action,{buffer=b,expr=expr,silent=true})
+    end
+    search_mouse=function(p)
+      if state~=s or p.winid~=w then return false end
+      local item=control(p.line,p.column-1)
+      if item then
+        local controls=s.buttons
+        vim.schedule(function()
+          if state==s and controls==s.buttons then
+            a.nvim_set_current_win(w)
+            sync()
+            if s.review then vim.cmd("stopinsert") end
+            item[5]()
+          end
+        end)
+        return true
+      end
+      if not s.review and (p.line==2 or s.expand and p.line==6) then
+        vim.schedule(function() if state==s then vim.cmd("startinsert") end end)
+        return false
+      end
+      return true
+    end
+    search_hint=function(p)
+      local item=state==s and p.winid==w and control(p.line,p.column-1)
+      return item and item[4]
+    end
+    map("<LeftMouse>",function()
+      return search_mouse(fn.getmousepos()) and "" or "<LeftMouse>"
+    end,true)
+    map("<MouseMove>",function()
+      local p=fn.getmousepos()
+      local item=p.winid==w and control(p.line,p.column-1)
+      a.nvim_echo({{item and item[4] or "","ModeMsg"}},false,{})
+    end)
+    map("<Esc>",function()
+      if s.review then s.review=nil; render(); focus(2) else vim.cmd("stopinsert"); close() end
+    end)
+    map("<Tab>",function()
+      if s.review then return end
+      sync()
+      s.expand=true; render(); focus(fn.line(".")==2 and 6 or 2)
+    end)
+    map("<C-f>",function() if not s.review then focus(2) end end)
+    map("<Up>",function() if s.review then vim.cmd("normal! k") else sync(); step(-1) end end)
+    map("<Down>",function() if s.review then vim.cmd("normal! j") else sync(); step(1) end end)
+    map("<S-CR>",function() if not s.review then step(-1) end end)
+    map("<CR>",function()
+      sync()
+      if s.review then
+        local item=control(fn.line("."),fn.col(".")-1)
+        if item then item[5]() end
+      elseif fn.line(".")==6 then apply(false) else step(1) end
+    end)
+    a.nvim_create_autocmd({"TextChangedI","TextChanged","TextChangedP"},{buffer=b,callback=sync})
+    a.nvim_create_autocmd("WinClosed",{pattern=tostring(w),once=true,callback=function()
+      if state==s then state=nil; clear() end
+      if not state then search_mouse,search_hint=nil,nil end
+    end})
+    a.nvim_create_autocmd({"BufEnter","TextChanged","TextChangedI","BufWritePost","WinClosed","FileType"},{
+      callback=function(ev)
+        if state~=s then return true end
+        if ev.buf==b or s.applying then return end
+        vim.schedule(function()
+          if state~=s then return end
+          if not a.nvim_win_is_valid(win) then close(); return end
+          if s.folder and (directory()~=s.root or ev.event=="BufWritePost") or a.nvim_win_get_buf(win)~=s.target
+            or ev.buf==s.target and ev.event:match("^TextChanged") then refresh() end
+        end)
+      end
+    })
+    refresh()
+    focus(2)
+  end
+  function _G.nvim_find_click(_,_,button)
+    if button=="l" then open(fn.getmousepos().winid) end
+  end
+  vim.keymap.set({"n","i","x"},"<C-f>",function()
+    local seed
+    if fn.mode()=="v" and fn.line("v")==fn.line(".") then
+      local x,y=fn.col("v"),fn.col(".")
+      local line=fn.getline(".")
+      local endcol=math.max(x,y)
+      seed=line:sub(math.min(x,y),endcol-1)..fn.strcharpart(line:sub(endcol),0,1)
+      vim.cmd("normal! v")
+    end
+    open(a.nvim_get_current_win(),seed)
+  end,{desc="Search and replace"})
+end
