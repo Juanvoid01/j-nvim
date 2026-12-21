@@ -53,6 +53,7 @@ end
 
 vim.g.netrw_banner = 0
 vim.g.netrw_winsize = 22
+vim.g.netrw_liststyle = 3
 do
   local api = vim.api
   local netrw = vim.fn["netrw#Call"]
@@ -125,7 +126,13 @@ do
 
   -- Netrw reapplies user mappings as it browses. Set the target only for this Enter.
   vim.cmd([[
-    function! NvimNetrwEnter(islocal) abort
+    function! NvimNetrwOpen(islocal) abort
+      return NvimNetrwEnter(a:islocal, 1)
+    endfunction
+    function! NvimNetrwEnter(islocal, ...) abort
+      if a:islocal && luaeval('_G.nvim_enter_folder(_A)', a:0 > 0)
+        return ''
+      endif
       let entry = netrw#Call('NetrwGetWord')
       let previous = g:netrw_chgwin
       let split = g:netrw_browse_split
@@ -145,7 +152,12 @@ do
       return ''
     endfunction
   ]])
-  vim.g.Netrw_UserMaps = vim.list_extend(vim.g.Netrw_UserMaps or {}, { { "<CR>", "NvimNetrwEnter" } })
+  -- Override TreeSqueeze each time netrw installs its tree mappings.
+  vim.g.Netrw_UserMaps = vim.list_extend(vim.g.Netrw_UserMaps or {}, {
+    { "<CR>", "NvimNetrwEnter" },
+    { "<S-CR>", "NvimNetrwOpen" },
+    { "<Right>", "NvimNetrwOpen" },
+  })
 end
 
 
@@ -428,6 +440,9 @@ end
 local netrw_git_marks = vim.api.nvim_create_namespace("NetrwGitDiff")
 local netrw_git_labels = { N = "NetrwGitNew", M = "NetrwGitModified", D = "NetrwGitDeleted" }
 local netrw_git_columns = {}
+local explorer_trees = {}
+local expanded, collapsed = {}, {}
+
 local netrw_git_statuscolumn = "%{%v:lua.nvim_netrw_git_column()%}"
 local netrw_git_field_groups = { "NetrwGitAdded", "NetrwGitRemoved", "NetrwGitFolder" }
 
@@ -529,7 +544,7 @@ local function set_explorer_lines(buf, win, first, lines, visible)
     opts.readonly, opts.modifiable = false, true
     api.nvim_buf_set_lines(buf, first, -1, false, wanted)
     opts.modified, opts.modifiable, opts.readonly = false, modifiable, readonly
-    if cursor[1] > first then
+    if cursor[1] > first and wanted[cursor[1] - first] ~= selected then
       for i, line in ipairs(wanted) do
         if line == selected then
           api.nvim_win_set_cursor(win, { first + i, cursor[2] })
@@ -541,9 +556,49 @@ local function set_explorer_lines(buf, win, first, lines, visible)
   netrw_lists[buf] = visible and { lines = lines, first = first, tick = api.nvim_buf_get_changedtick(buf) } or nil
 end
 
+-- Keep netrw's root listing and tree paths. Only enumerate visible branches.
+local function explorer_tree(win, root, stats)
+  local dict = vim.w[win].netrw_treedict or {}
+  local top = dict[root] or dict[root .. "/"]
+  if not top then return end
+  local open = {}
+  local lines = { "../", vim.fn.fnamemodify(root, ":t") .. "/" }
+  local function append(parent, names, indent)
+    for _, name in ipairs(names) do
+      if name ~= "../" and name ~= "./" then
+        lines[#lines + 1] = indent .. name
+        if name:sub(-1) == "/" then
+          local path = parent:gsub("/+$", "") .. "/" .. name:sub(1, -2)
+          local show = expanded[path]
+          if stats then show = stats.folders[path] and not collapsed[path] end
+          if show then
+            local children = {}
+            for child, kind in vim.fs.dir(path) do
+              local suffix = kind == "directory" and "/" or kind == "link" and "@" or ""
+              children[#children + 1] = vim.fn.strtrans(child) .. suffix
+            end
+            table.sort(children, function(a, b)
+              local ad, bd = a:sub(-1) == "/", b:sub(-1) == "/"
+              if ad ~= bd then return ad end
+              return a < b
+            end)
+            open[path] = children
+            append(path, children, indent .. "| ")
+          end
+        end
+      end
+    end
+  end
+  append(root, top, "| ")
+  local listing = vim.tbl_extend("force", open, { [root] = top })
+  if not vim.deep_equal(dict, listing) then vim.w[win].netrw_treedict = listing end
+  return lines, open
+end
+
 local function render_netrw_git(buf, worktree)
   vim.api.nvim_buf_clear_namespace(buf, netrw_git_marks, 0, -1)
   netrw_git_columns[buf] = nil
+  explorer_trees[buf] = nil
   local stats = git_diff_stats[worktree]
   local directory = netrw_directory(buf)
   local win = vim.fn.win_findbuf(buf)[1]
@@ -551,7 +606,7 @@ local function render_netrw_git(buf, worktree)
   local first = math.max(0, (vim.w[win].netrw_bannercnt or 1) - 1)
   vim.w[win].git_counts = nil
   vim.wo[win].winbar = netrw_bar
-  if not (stats and directory) then
+  if not directory or directory:find("://", 1, true) then
     if netrw_lists[buf] then set_explorer_lines(buf, win, first, explorer_lines(buf, first)) end
     clear_netrw_git_column(win)
     return
@@ -564,10 +619,22 @@ local function render_netrw_git(buf, worktree)
 
   local tree = style == 3
   local root = (tree and (vim.w[win].netrw_treetop or directory) or directory):gsub("/+$", "")
-  local open = tree and (vim.w[win].netrw_treedict or {}) or {}
-  vim.w[win].git_counts = stats.folders[root] and stats.folders[root].counts or { M = 0, N = 0, D = 0 }
-  local lines = explorer_lines(buf, first)
-  local visible = vim.w[win].git_only_changes and {} or nil
+  if root == "" then root = "/" end
+  if stats then
+    vim.w[win].git_counts = stats.folders[root] and stats.folders[root].counts or { M = 0, N = 0, D = 0 }
+  end
+  local filtered = stats and vim.w[win].git_only_changes
+  local lines, open, layout
+  if tree then
+    lines, open = explorer_tree(win, root, filtered and stats)
+    if not lines then return end
+    layout = { dirs = { [first + 1] = vim.fs.dirname(root), [first + 2] = root }, open = open, root = root }
+    explorer_trees[buf] = layout
+  else
+    lines = explorer_lines(buf, first)
+  end
+  stats = stats or { folders = {}, files = {}, deleted = {} }
+  local visible = filtered and {} or nil
   local parents = { [0] = root }
   local entries = {}
   local function add_deleted(folder, row, indent)
@@ -589,12 +656,15 @@ local function render_netrw_git(buf, worktree)
     local parent = parents[depth]
     if parent and name ~= "./" and name ~= "../" then
       local line_number = first + (visible and #visible or row - 1)
-      local path = parent .. "/" .. name
+      local path = parent:gsub("/+$", "") .. "/" .. name
       local info
       if name:sub(-1) == "/" then
         local folder = tree and depth == 0 and root or path:sub(1, -2)
         parents[depth + 1] = folder
         info = stats.folders[folder]
+        if layout and depth > 0 and (not filtered or info) then
+          layout.dirs[line_number + 1] = folder
+        end
         if tree and (depth == 0 or open[folder] or open[folder .. "/"]) then
           add_deleted(folder, line_number, indent .. (indent:sub(-2) == "| " and "| " or "│ "))
         end
@@ -615,7 +685,7 @@ local function render_netrw_git(buf, worktree)
       table.insert(visible, line)
     end
   end
-  if visible or netrw_lists[buf] then set_explorer_lines(buf, win, first, lines, visible) end
+  if tree or visible or netrw_lists[buf] then set_explorer_lines(buf, win, first, lines, visible) end
   if not tree then
     -- Keep deletions near the top, below the first navigable netrw row.
     -- Virtual lines at the end can fall below the last reachable line.
@@ -901,30 +971,118 @@ vim.api.nvim_create_autocmd(git_refresh_events, {
     end
   end,
 })
+-- Older VTE terminals send CR for both Enter and Shift+Enter. On local
+-- X11 only, sample the modifier state when handling a folder's Enter.
+local function explorer_shift()
+  if not vim.env.VTE_VERSION or vim.env.XDG_SESSION_TYPE ~= "x11"
+    or not vim.env.DISPLAY or vim.env.SSH_CONNECTION or vim.env.TMUX then return false end
+  local ok, held = pcall(function()
+    local ffi = require("ffi")
+    local x11 = ffi.load("libX11.so.6")
+    if not pcall(ffi.typeof, "JNvimXkbState") then
+      ffi.cdef[[
+      typedef struct {
+        unsigned char group, locked_group;
+        unsigned short base_group, latched_group;
+        unsigned char mods, base_mods, latched_mods, locked_mods, compat_state;
+        unsigned char grab_mods, compat_grab_mods, lookup_mods, compat_lookup_mods;
+        unsigned short ptr_buttons;
+      } JNvimXkbState;
+      void *XOpenDisplay(const char *);
+      int XCloseDisplay(void *);
+      int XkbGetState(void *, unsigned int, JNvimXkbState *);
+      ]]
+    end
+    local display = x11.XOpenDisplay(nil)
+    if display == nil then return false end
+    local state = ffi.new("JNvimXkbState[1]")
+    local status = x11.XkbGetState(display, 0x100, state)
+    x11.XCloseDisplay(display)
+    return status == 0 and state[0].mods % 2 == 1
+  end)
+  return ok and held
+end
+
+-- Parent navigation always changes the root. Regular folders toggle in place.
+function _G.nvim_enter_folder(change_root)
+  local buf = vim.api.nvim_get_current_buf()
+  local tree = explorer_trees[buf]
+  local path = tree and tree.dirs[vim.fn.line(".")]
+  if not path then return false end
+  if path == tree.root then return true end
+  if change_root ~= 0 or path == vim.fs.dirname(tree.root) or explorer_shift() then
+    vim.w.netrw_treetop = path
+    vim.w.netrw_treedict = nil
+    vim.fn["netrw#LocalBrowseCheck"](path)
+  else
+    if vim.w.git_only_changes and vim.w.git_counts then
+      collapsed[path] = tree.open[path] and true or nil
+    else
+      expanded[path] = not tree.open[path] or nil
+    end
+    render_netrw_git(buf, statusline_worktree(buf))
+    vim.cmd("redrawstatus")
+  end
+  return true
+end
+
+local function explorer_folder(pos)
+  if pos.winid == 0 or pos.line == 0 or pos.winrow == 1 then return end
+  local tree = explorer_trees[vim.api.nvim_win_get_buf(pos.winid)]
+  local path = tree and tree.dirs[pos.line]
+  if path and vim.fn.screenpos(pos.winid, pos.line, 1).row == pos.screenrow then
+    return path, tree
+  end
+end
+
 -- Use the same file target as Enter, leaving winbar clicks to Neovim.
-local function explorer_selection(pos)
+local function explorer_selection(pos, double)
   if pos.winid == 0 or pos.line == 0 then return end
   local buf = vim.api.nvim_win_get_buf(pos.winid)
   local directory = netrw_directory(buf)
   if directory and not directory:find("://", 1, true)
     and pos.line >= (vim.w[pos.winid].netrw_bannercnt or 1)
     and pos.wincol <= vim.api.nvim_win_get_width(pos.winid) then
+    if double and explorer_folder(pos) then
+      -- Replaying the double-click would also start Visual selection.
+      vim.schedule(function()
+        if not vim.api.nvim_win_is_valid(pos.winid) or not explorer_folder(pos) then return end
+        vim.api.nvim_set_current_win(pos.winid)
+        vim.api.nvim_win_set_cursor(pos.winid, { pos.line, 0 })
+        _G.nvim_enter_folder(1)
+      end)
+      return ""
+    end
     return "<LeftMouse><Cmd>call NvimNetrwEnter(1)<CR>"
   end
 end
 
+-- Netrw binds right-click to removal. Route clicks by the window under
+-- the pointer, even when the editor has keyboard focus.
+local function explorer_right_click()
+  local pos = vim.fn.getmousepos()
+  if pos.winid == 0 or vim.bo[vim.api.nvim_win_get_buf(pos.winid)].filetype ~= "netrw" then
+    return "<RightMouse>"
+  end
+  if explorer_folder(pos) then return explorer_selection(pos, true) or "" end
+  return ""
+end
+
+vim.keymap.set("n", "<RightMouse>", explorer_right_click, { expr = true })
 local function explorer_mouse(buf)
+  vim.keymap.set("n", "<RightMouse>", explorer_right_click, { buffer = buf, expr = true })
+  vim.keymap.set("x", "<RightMouse>", "<Esc>", { buffer = buf })
   if vim.g.netrw_mousemaps ~= 1 then return end
-  local function mouse(fallback)
+  local function mouse(fallback, double)
     local pos = vim.fn.getmousepos()
     if pos.winid ~= 0 and pos.winrow == 1 and vim.wo[pos.winid].winbar ~= "" then
       return "<LeftMouse>"
     end
-    return explorer_selection(pos) or fallback
+    return explorer_selection(pos, double) or fallback
   end
   local opts = { buffer = buf, expr = true }
   vim.keymap.set("n", "<LeftMouse>", function() return mouse("<Plug>NetrwLeftmouse") end, opts)
-  vim.keymap.set("n", "<2-LeftMouse>", function() return mouse("<Plug>Netrw2Leftmouse") end, opts)
+  vim.keymap.set("n", "<2-LeftMouse>", function() return mouse("<Plug>Netrw2Leftmouse", true) end, opts)
 end
 
 vim.api.nvim_create_autocmd("FileType", {
@@ -962,6 +1120,7 @@ vim.api.nvim_create_autocmd("BufWinEnter", {
 vim.api.nvim_create_autocmd("BufWipeout", {
   group = statusline_git,
   callback = function(args)
+    explorer_trees[args.buf] = nil
     netrw_lists[args.buf] = nil
     netrw_git_columns[args.buf] = nil
   end,
@@ -2276,6 +2435,10 @@ do
     vim.keymap.set("n", "<MouseMove>", function()
       local pos = vim.fn.getmousepos()
       local hint = search_hint and search_hint(pos)
+      local folder, tree = explorer_folder(pos)
+      if folder and folder ~= tree.root and folder ~= vim.fs.dirname(tree.root) then
+        hint = (tree.open[folder] and "Collapse" or "Expand") .. " (Enter) · Open folder (right-click, Shift+Enter or →)"
+      end
       if pos.winid ~= 0 and pos.winrow == 1 and vim.wo[pos.winid].winbar == bar then
         hint = select(2, diff_controls(pos.winid, pos.wincol))
       else

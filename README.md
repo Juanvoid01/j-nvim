@@ -37,6 +37,10 @@ When you start with `nvim .`, press Enter or click a file to open it on the righ
 
 The sidebar defaults to 22% of the window width. A single header replaces the netrw banner. It shows the folder name when space permits and counts modified (**M**), added (**A**) and deleted (**D**) files for the selected Git range. The button shows the current view. Click **All files** to filter to changes and their parent folders. Click **Only modified** to return to the full listing. Narrow windows shorten the labels.
 
+Click anywhere on a folder row or press **Enter** to expand or collapse it inline. This leaves the search directory unchanged. Right-click, double-click or press **Shift+Enter** to open the folder as the explorer root. On local X11 sessions with VTE terminals, the explorer checks whether Shift is held when Enter arrives. Use **→** if your terminal cannot distinguish Shift+Enter. Enter on the root name leaves the cursor in place. Select `../` to go up one directory.
+
+**Only modified** automatically expands folders containing changes. Folders you collapse stay closed across saves and Git refreshes. **All files** remembers its own expanded folders for the session.
+
 ## Git comparison range
 
 Click **Local changes ▾** in the statusline to choose the comparison for this worktree. The menu supports the mouse wheel, hover, click, and keyboard navigation with ↑/↓ or j/k, Enter and Escape.
