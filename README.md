@@ -15,7 +15,7 @@ My personal Neovim config in a single `init.lua`, with no third-party plugins. I
 - **Git** (`git`) for local comparisons, change signs, the explorer and inline blame.
 - **Optional GitHub CLI** (`gh`) for PR numbers and base branches. Run `gh auth login` to enable GitHub lookups. Local comparisons work without it.
 
-The installer uses Bash. The installer and config also use `sh` and standard Unix utilities (`dirname`, `cmp`, `mkdir`, `cp`, `head`, `mktemp`, `rm` and `env`). Tested with Neovim 0.9.5 and Git 2.43.0.
+The installer uses Bash. The installer and config also use `sh` and standard Unix utilities (`cat`, `dirname`, `cmp`, `mkdir`, `cp`, `mv`, `head`, `mktemp`, `rm` and `env`). Tested with Neovim 0.9.5 and Git 2.43.0.
 
 ## Installation
 
@@ -23,7 +23,24 @@ On Ubuntu 24.04, install the main dependencies with `sudo apt install neovim git
 
 Run `./install.sh` from this repo. It checks for missing commands before writing files. You can install missing tools in another terminal and ask the script to check again. If only `gh` is missing, you can continue without it. In non-interactive mode, missing required commands stop installation and missing `gh` produces a warning.
 
-The script copies `init.lua` to `${XDG_CONFIG_HOME:-$HOME/.config}/nvim/init.lua`. If a different config already exists, move it first. Then start Neovim with `nvim .`.
+The script copies `init.lua` to `${XDG_CONFIG_HOME:-$HOME/.config}/nvim/init.lua`. By default it stops if a different config already exists. Run `./install.sh --force` (or `./install.sh -f`) to overwrite `init.lua` and rebuild only the parsers you select. Unselected parsers and unrelated files stay in place. Start Neovim with `nvim .`.
+
+## Optional Tree-sitter highlighting
+
+The installer asks separately about C, C++, Rust and QML. Press Enter to skip any language. Neovim uses working parsers it already has, usually including C. Without a compatible parser and queries, the editor uses regex highlighting. The VS Code Dark+ colors for both modes are in `init.lua`. Headers follow Neovim’s filetype detection.
+
+For each selected missing parser, the script downloads a pinned grammar from GitHub and compiles its generated C sources locally. It looks for `CC`, `cc`, `gcc`, `clang` or `g++`. If none is available, install a compiler in another terminal (on Ubuntu, `sudo apt install build-essential`) and choose to recheck, or decline to continue with regex highlighting. No Rust toolchain, Qt SDK or Tree-sitter CLI is needed.
+
+The script tests each build in Neovim before placing the library in `parser/` and its highlight rules in `queries/` beside the installed `init.lua`. Without `--force`, it keeps existing parser and query files. A failed download or build does not block the other languages. Rerun the installer to add more parsers later.
+
+Non-interactive installs skip downloads by default. To choose languages explicitly, run one of these commands.
+
+```sh
+J_NVIM_PARSERS="cpp rust qml" ./install.sh
+J_NVIM_PARSERS=all ./install.sh
+```
+
+Sources are [tree-sitter-c](https://github.com/tree-sitter/tree-sitter-c), [tree-sitter-cpp](https://github.com/tree-sitter/tree-sitter-cpp), [tree-sitter-rust](https://github.com/tree-sitter/tree-sitter-rust) and [tree-sitter-qmljs](https://github.com/yuja/tree-sitter-qmljs). The installer combines custom highlighting rules embedded in `install.sh` with the downloaded rules and includes the upstream notice as comments in each installed query.
 
 ## Reading text and Markdown
 

@@ -2560,6 +2560,111 @@ end
 vim.opt.termguicolors = true
 vim.opt.background = "dark"
 
+-- VS Code Dark+ colors shared by Tree-sitter and Vim syntax.
+do
+  local api = vim.api
+  local group = api.nvim_create_augroup("CodeColors", { clear = true })
+  local parsers = { c = "c", cpp = "cpp", rust = "rust", qml = "qmljs", qmljs = "qmljs" }
+  vim.filetype.add({ extension = { qml = "qml" } })
+  local function colors()
+    local function paint(dark, light, captures, syntax)
+      local style = { fg = vim.o.background == "light" and light or dark }
+      for name in syntax:gmatch("%S+") do api.nvim_set_hl(0, name, style) end
+      for capture in captures:gmatch("%S+") do
+        for _, lang in ipairs({ "c", "cpp", "rust", "qmljs" }) do
+          api.nvim_set_hl(0, "@" .. capture .. "." .. lang, style)
+        end
+      end
+    end
+    paint("#569CD6", "#225db1", "keyword keyword.operator keyword.modifier keyword.type storageclass type.qualifier",
+      "cStorageClass cTypedef cStructure cOperator cppStatement cppStorageClass cppModifier cppStructure cppOperator rustKeyword rustTypedef rustStructure rustStorage JQmlKeyword")
+    paint("#569CD6", "#225db1", "type.builtin variable.builtin boolean constant.builtin",
+      "cType cppType cppBoolean rustBoolean rustSelf")
+    paint("#C586C0", "#783da2", "keyword.return keyword.conditional keyword.repeat keyword.exception conditional repeat",
+      "cStatement cConditional cRepeat cppExceptions rustConditional rustRepeat JQmlFlow")
+    paint("#4EC9B0", "#007267", "type type.definition namespace module constructor", "JCppType JCppScope rustType JQmlType")
+    paint("#DCDCAA", "#885600", "function function.call function.method function.method.call function.signal method method.call",
+      "JCFunction rustFunction rustFuncName rustFuncCall JQmlFunction")
+    paint("#9CDCFE", "#245488", "variable parameter variable.parameter field variable.member property", "JCVariable rustIdentifier JQmlIdentifier")
+    paint("#B5CEA8", "#356a20", "number number.float float", "cNumber cFloat cOctal cppNumber cppFloat rustNumber rustFloat JQmlNumber")
+    paint("#CE9178", "#a13e12", "string character", "cString cCharacter cppString cppCharacter cppRawString rustString rustCharacter JQmlString")
+    paint("#C586C0", "#a12462", "include preproc define keyword.import keyword.directive keyword.directive.define function.macro",
+      "cInclude cPreProc cPreCondit cDefine cppModule rustMacro rustAttribute")
+    paint("#C586C0", "#a12462", "constant", "cConstant cppConstant JCConstant rustConstant")
+    paint("#6A9955", "#586879", "comment comment.documentation", "cComment rustCommentLine rustCommentLineDoc JQmlComment")
+    paint("#D4D4D4", "#404040", "operator punctuation.delimiter punctuation.bracket conditional.ternary", "JCOperator rustOperator")
+  end
+  colors()
+  api.nvim_create_autocmd("ColorScheme", { group = group, callback = colors })
+
+  local function start_parser(buf, lang)
+    if not vim.treesitter.query.get(lang, "highlights") then return false end
+    vim.treesitter.start(buf, lang)
+    return true
+  end
+
+  -- Let the runtime load its syntax first. A missing parser or incompatible
+  -- query leaves the built-in string, comment and keyword rules in place.
+  api.nvim_create_autocmd("FileType", {
+    group = group,
+    callback = function(ev)
+      local buf, ft = ev.buf, ev.match
+      local lang = parsers[ft]
+      if vim.b[buf].j_code_parser and vim.b[buf].j_code_parser ~= lang then
+        vim.b[buf].j_code_parser = nil
+        vim.treesitter.stop(buf)
+      end
+      if not lang then return end
+      vim.schedule(function()
+        if not api.nvim_buf_is_loaded(buf) or vim.bo[buf].filetype ~= ft or vim.bo[buf].buftype ~= "" then return end
+        if vim.b[buf].j_code_parser then return end
+        local ok, started = pcall(start_parser, buf, lang)
+        if ok and started then
+          vim.b[buf].j_code_parser = lang
+          return
+        end
+        api.nvim_buf_call(buf, function()
+          vim.bo[buf].syntax = ft
+          if lang == "rust" then return end
+          if lang == "qmljs" then
+            -- Neovim 0.9 ships without QML syntax.
+            if not vim.b[buf].current_syntax then
+              vim.cmd([[
+                syntax keyword JQmlKeyword import as pragma component property signal readonly required default alias function var let const new true false null
+                syntax keyword JQmlFlow if else return for while switch case break continue
+                syntax match JQmlIdentifier /\<\h\w*\>/
+                syntax match JQmlType /\<\u\w*\>/
+                syntax match JQmlFunction /\<\h\w*\ze\s*(/
+                syntax match JQmlNumber /\<\d\+\%(\.\d\+\)\?\>/
+                syntax region JQmlString start=+"+ skip=+\\.+ end=+"+
+                syntax region JQmlString start=+'+ skip=+\\.+ end=+'+
+                syntax region JQmlString start=+`+ skip=+\\.+ end=+`+
+                syntax match JQmlComment +//.*$+
+                syntax region JQmlComment start=+/\*+ end=+\*/+
+              ]])
+              vim.b[buf].current_syntax = "qml"
+            end
+            return
+          end
+          vim.cmd([[
+            syntax match JCVariable /\<\h\w*\>/
+            syntax match JCOperator /[+*=!%&|^~?:<>-]/
+            syntax match JCConstant /\<[A-Z][A-Z0-9_]\+\>/
+            syntax match JCFunction /\<\h\w*\ze\s*(/
+          ]])
+          if lang == "cpp" then
+            vim.cmd([[
+              syntax match JCppScope /\<\h\w*\ze::/
+              syntax match JCppType /\<\u\w*\l\w*\>/
+              syntax match JCppType /\<\h\w*\ze<\h/
+            ]])
+          end
+        end)
+      end)
+    end,
+  })
+end
+
 local function diff_highlights()
   local set = vim.api.nvim_set_hl
   local light = vim.o.background == "light"
