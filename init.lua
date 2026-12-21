@@ -2564,28 +2564,33 @@ vim.opt.background = "dark"
 do
   local api = vim.api
   local group = api.nvim_create_augroup("CodeColors", { clear = true })
-  local parsers = { c = "c", cpp = "cpp", rust = "rust", qml = "qmljs", qmljs = "qmljs" }
-  vim.filetype.add({ extension = { qml = "qml" } })
+  local parsers = {
+    c = "c", cpp = "cpp", rust = "rust", qml = "qmljs", qmljs = "qmljs",
+    javascript = "javascript", cmake = "cmake", python = "python", xml = "xml",
+    json = "json", yaml = "yaml", markdown = "markdown", sh = "bash", bash = "bash", lua = "lua",
+  }
+  -- Neovim already detects CMakeLists.txt, .idl and templates like .cpp.in.
+  vim.filetype.add({ extension = { qml = "qml", qrc = "xml", svg = "xml", repos = "yaml" } })
   local function colors()
     local function paint(dark, light, captures, syntax)
       local style = { fg = vim.o.background == "light" and light or dark }
       for name in syntax:gmatch("%S+") do api.nvim_set_hl(0, name, style) end
       for capture in captures:gmatch("%S+") do
-        for _, lang in ipairs({ "c", "cpp", "rust", "qmljs" }) do
+        for _, lang in pairs(parsers) do
           api.nvim_set_hl(0, "@" .. capture .. "." .. lang, style)
         end
       end
     end
-    paint("#569CD6", "#225db1", "keyword keyword.operator keyword.modifier keyword.type storageclass type.qualifier",
+    paint("#569CD6", "#225db1", "keyword keyword.function keyword.operator keyword.modifier keyword.type storageclass type.qualifier",
       "cStorageClass cTypedef cStructure cOperator cppStatement cppStorageClass cppModifier cppStructure cppOperator rustKeyword rustTypedef rustStructure rustStorage JQmlKeyword")
     paint("#569CD6", "#225db1", "type.builtin variable.builtin boolean constant.builtin",
       "cType cppType cppBoolean rustBoolean rustSelf")
     paint("#C586C0", "#783da2", "keyword.return keyword.conditional keyword.repeat keyword.exception conditional repeat",
       "cStatement cConditional cRepeat cppExceptions rustConditional rustRepeat JQmlFlow")
     paint("#4EC9B0", "#007267", "type type.definition namespace module constructor", "JCppType JCppScope rustType JQmlType")
-    paint("#DCDCAA", "#885600", "function function.call function.method function.method.call function.signal method method.call",
+    paint("#DCDCAA", "#885600", "function function.builtin function.call function.method function.method.call function.signal method method.call",
       "JCFunction rustFunction rustFuncName rustFuncCall JQmlFunction")
-    paint("#9CDCFE", "#245488", "variable parameter variable.parameter field variable.member property", "JCVariable rustIdentifier JQmlIdentifier")
+    paint("#9CDCFE", "#245488", "variable parameter variable.parameter field variable.member property string.special.key", "JCVariable rustIdentifier JQmlIdentifier")
     paint("#B5CEA8", "#356a20", "number number.float float", "cNumber cFloat cOctal cppNumber cppFloat rustNumber rustFloat JQmlNumber")
     paint("#CE9178", "#a13e12", "string character", "cString cCharacter cppString cppCharacter cppRawString rustString rustCharacter JQmlString")
     paint("#C586C0", "#a12462", "include preproc define keyword.import keyword.directive keyword.directive.define function.macro",
@@ -2593,6 +2598,18 @@ do
     paint("#C586C0", "#a12462", "constant", "cConstant cppConstant JCConstant rustConstant")
     paint("#6A9955", "#586879", "comment comment.documentation", "cComment rustCommentLine rustCommentLineDoc JQmlComment")
     paint("#D4D4D4", "#404040", "operator punctuation.delimiter punctuation.bracket conditional.ternary", "JCOperator rustOperator")
+    paint("#569CD6", "#225db1", "tag text.title markup.heading",
+      "xmlTagName xmlEndTag xmlTag luaStatement pythonStatement javaScriptStatement shStatement idlStructure idlType JDdsType")
+    paint("#C586C0", "#783da2", "attribute punctuation.special",
+      "JDdsAnnotation JQtDirective luaCond luaRepeat pythonConditional pythonRepeat javaScriptConditional shConditional cmakeCommandConditional")
+    paint("#DCDCAA", "#885600", "", "cmakeCommand luaFunction pythonFunction javaScriptFunction shFunction")
+    paint("#9CDCFE", "#245488", "text.uri markup.link",
+      "xmlAttrib jsonKeyword yamlBlockMappingKey cmakeVariableValue shVariable luaIdentifier")
+    paint("#B5CEA8", "#356a20", "", "jsonNumber yamlInteger luaNumber pythonNumber javaScriptNumber shNumber idlNumber")
+    paint("#CE9178", "#a13e12", "text.literal markup.raw string.special",
+      "xmlString jsonString yamlString cmakeString luaString pythonString javaScriptStringD javaScriptStringS shDoubleQuote shSingleQuote idlString")
+    paint("#6A9955", "#586879", "", "xmlComment yamlComment cmakeComment luaComment pythonComment javaScriptComment javaScriptLineComment shComment idlComment")
+    paint("#4EC9B0", "#007267", "", "idlStructName idlModuleName idlEnumName markdownH1 markdownH2 markdownH3")
   end
   colors()
   api.nvim_create_autocmd("ColorScheme", { group = group, callback = colors })
@@ -2614,10 +2631,19 @@ do
         vim.b[buf].j_code_parser = nil
         vim.treesitter.stop(buf)
       end
-      if not lang then return end
+      if not lang and ft ~= "idl" then return end
       vim.schedule(function()
         if not api.nvim_buf_is_loaded(buf) or vim.bo[buf].filetype ~= ft or vim.bo[buf].buftype ~= "" then return end
         if vim.b[buf].j_code_parser then return end
+        if ft == "idl" then
+          api.nvim_buf_call(buf, function()
+            vim.cmd([[
+              syntax match JDdsAnnotation /@\h\w*\%(::\h\w*\)*/ containedin=ALLBUT,idlComment,idlString,idlCommentL
+              syntax keyword JDdsType int8 uint8 int16 uint16 int32 uint32 int64 uint64 float32 float64 float128 map bitset bitmask bitfield containedin=ALLBUT,idlComment,idlString,idlCommentL
+            ]])
+          end)
+          return
+        end
         local ok, started = pcall(start_parser, buf, lang)
         if ok and started then
           vim.b[buf].j_code_parser = lang
@@ -2625,7 +2651,10 @@ do
         end
         api.nvim_buf_call(buf, function()
           vim.bo[buf].syntax = ft
-          if lang == "rust" then return end
+          if lang == "javascript" then
+            vim.cmd([[syntax match JQtDirective /^\s*\.\%(pragma\|import\)\>.*$/]])
+          end
+          if lang ~= "c" and lang ~= "cpp" and lang ~= "qmljs" then return end
           if lang == "qmljs" then
             -- Neovim 0.9 ships without QML syntax.
             if not vim.b[buf].current_syntax then

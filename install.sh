@@ -63,25 +63,35 @@ fi
 
 # A normal unattended install stays offline. Select individual parsers with
 # J_NVIM_PARSERS="cpp rust qml" or use "all".
+languages=(c cpp rust qml javascript cmake python xml json yaml markdown bash lua)
+labels=(C C++ Rust QML JavaScript CMake Python XML JSON YAML Markdown Bash Lua)
 selected=()
-if [[ -n ${J_NVIM_PARSERS:-} ]]; then
-  read -ra selected <<< "$J_NVIM_PARSERS"
-  if [[ $J_NVIM_PARSERS == all ]]; then selected=(c cpp rust qml); fi
-elif [[ -t 0 ]]; then
-  echo 'Optional Tree-sitter parsers (GitHub download and local build). Skip for built-in or regex highlighting.'
-  prompt="Install if missing"
-  if "$force"; then prompt="Install or rebuild"; fi
-  for lang in c cpp rust qml; do
-    case $lang in
-      c) label='C (usually included with Neovim)' ;;
-      cpp) label='C++' ;;
-      rust) label='Rust' ;;
-      qml) label='QML' ;;
-    esac
-    read -r -p "$prompt: $label parser? [y/N] " answer || break
-    if [[ $answer =~ ^[Yy]([Ee][Ss])?$ ]]; then selected+=("$lang"); fi
+selection=${J_NVIM_PARSERS:-}
+if [[ -z $selection && -t 0 ]]; then
+  echo 'Optional Tree-sitter parsers (GitHub download and local build)'
+  for i in "${!labels[@]}"; do
+    printf '%2d. %-14s' "$((i+1))" "${labels[i]}"
+    if (( (i+1) % 4 == 0 )); then echo; fi
   done
+  printf '\nA. All    N. None (keep existing highlighting)\n'
+  if "$force"; then echo 'Selected parsers will be rebuilt.'; fi
+  read -r -p 'Numbers or names (e.g. 2,4,5,13) [N]: ' selection || selection=
 fi
+read -ra choices <<< "${selection//,/ }"
+for choice in "${choices[@]}"; do
+  case $choice in
+    A|a|all|All) selected=("${languages[@]}"); break ;;
+    N|n|none|None) selected=(); break ;;
+    [1-9]|1[0-3]) choice=${languages[choice-1]} ;;
+    qmljs) choice=qml ;;
+    *)
+      for i in "${!labels[@]}"; do
+        if [[ $choice == "${labels[i]}" ]]; then choice=${languages[i]}; break; fi
+      done
+      ;;
+  esac
+  if [[ " ${selected[*]} " != *" $choice "* ]]; then selected+=("$choice"); fi
+done
 (( ${#selected[@]} )) || exit 0
 
 # Check existing parsers before asking for a compiler. Run in a fresh process
@@ -106,6 +116,32 @@ find_compiler() {
 # Append local captures to each grammar's upstream highlighting rules.
 extra_queries() {
   case $1 in
+    cmake) cat <<'SCM'
+(normal_command (identifier) @function)
+[(if) (elseif) (else) (endif) (foreach) (endforeach) (while) (endwhile)] @conditional
+[(function) (endfunction) (macro) (endmacro) (block) (endblock)] @keyword
+[(line_comment) (bracket_comment)] @comment
+[(quoted_argument) (bracket_argument)] @string
+(variable) @variable
+((unquoted_argument) @constant (#lua-match? @constant "^[A-Z][A-Z_0-9]+$"))
+SCM
+      ;;
+    javascript) cat <<'SCM'
+
+; Qt directives are outside standard JavaScript. Keep the rest of the
+; file on the regular JS grammar and color the directive tokens.
+((ERROR) @keyword.import
+ (#lua-match? @keyword.import "^%.pragma")
+ (#set! "priority" 90))
+((ERROR) @keyword.import
+ (#lua-match? @keyword.import "^%.import")
+ (#set! "priority" 90))
+(ERROR [(identifier) (property_identifier)] @keyword.import
+ (#any-of? @keyword.import "pragma" "import" "as"))
+(ERROR (member_expression property: (property_identifier) @keyword.import)
+ (#eq? @keyword.import "import"))
+SCM
+      ;;
     cpp) cat <<'SCM'
 
 ; Distinguish built-ins and control flow from the broader upstream captures.
@@ -158,21 +194,27 @@ build_parser() (
   [[ $(git -C "$src" rev-parse HEAD) == "$revision" ]] || { echo "Unexpected $tag revision" >&2; exit 1; }
 
   mkdir -p "$stage/parser" "$stage/queries/$lang"
-  sources=("$src/src/parser.c")
-  if [[ -f "$src/src/scanner.c" ]]; then sources+=("$src/src/scanner.c"); fi
-  "$compiler" -x c -O2 -fPIC -shared -I"$src/src" "${sources[@]}" -o "$stage/parser/$lang.so"
+  local grammar="$src" upstream="$src/queries/highlights.scm" license="$src/LICENSE"
+  case $lang in
+    xml) grammar="$src/xml"; upstream="$src/queries/xml/highlights.scm" ;;
+    markdown) grammar="$src/tree-sitter-markdown"; upstream="$grammar/queries/highlights.scm" ;;
+    lua) license="$src/LICENSE.md" ;;
+  esac
+  sources=("$grammar/src/parser.c")
+  if [[ -f "$grammar/src/scanner.c" ]]; then sources+=("$grammar/src/scanner.c"); fi
+  "$compiler" -x c -O2 -fPIC -shared -I"$grammar/src" "${sources[@]}" -o "$stage/parser/$lang.so"
 
   query="$stage/queries/$lang/highlights.scm"
   # Neovim reads inheritance directives at the very start of a query.
   {
     if [[ $lang == cpp ]]; then echo '; inherits: c'; fi
-    cat "$src/queries/highlights.scm"
+    if [[ $lang != cmake ]]; then cat "$upstream"; fi
     extra_queries "$lang"
     # Keep upstream attribution with the installed rules.
     printf '\n; %s @ %s\n' "$repo" "$revision"
     while IFS= read -r line || [[ -n $line ]]; do
       printf '; %s\n' "$line"
-    done < "$src/LICENSE"
+    done < "$license"
   } > "$query"
   [[ -s "$stage/parser/$lang.so" ]]
   check_parser "$lang" "$stage"
@@ -199,6 +241,15 @@ for lang in "${selected[@]}"; do
     cpp) repo=tree-sitter/tree-sitter-cpp; tag=v0.23.4; revision=f41e1a044c8a84ea9fa8577fdd2eab92ec96de02 ;;
     rust) repo=tree-sitter/tree-sitter-rust; tag=v0.23.2; revision=cad8a206f2e4194676b9699f26f6560d07130d3f ;;
     qml|qmljs) lang=qmljs; repo=yuja/tree-sitter-qmljs; tag=0.3.1; revision=de96ed62abded51fcdfcbeaaa120e0dd0d20c697 ;;
+    javascript) repo=tree-sitter/tree-sitter-javascript; tag=v0.23.1; revision=3a837b6f3658ca3618f2022f8707e29739c91364 ;;
+    cmake) repo=uyha/tree-sitter-cmake; tag=v0.5.0; revision=d3f2a7595a9cb44fb331f523fcd6bd186c1c4226 ;;
+    python) repo=tree-sitter/tree-sitter-python; tag=v0.23.6; revision=bffb65a8cfe4e46290331dfef0dbf0ef3679de11 ;;
+    xml) repo=tree-sitter-grammars/tree-sitter-xml; tag=v0.7.0; revision=4b64dd3a03ec002258d6268d712fd93716d6ab57 ;;
+    json) repo=tree-sitter/tree-sitter-json; tag=v0.24.8; revision=ee35a6ebefcef0c5c416c0d1ccec7370cfca5a24 ;;
+    yaml) repo=tree-sitter-grammars/tree-sitter-yaml; tag=v0.7.0; revision=b733d3f5f5005890f324333dd57e1f0badec5c87 ;;
+    markdown) repo=tree-sitter-grammars/tree-sitter-markdown; tag=v0.3.2; revision=1c8dea73bc0c996d92dd9ebc30dd388716b1c5db ;;
+    bash) repo=tree-sitter/tree-sitter-bash; tag=v0.23.3; revision=487734f87fd87118028a65a4599352fa99c9cde8 ;;
+    lua) repo=tree-sitter-grammars/tree-sitter-lua; tag=v0.2.0; revision=99fc677e6971c425e8d407f59c77ab897e585c92 ;;
     *) printf 'Unknown parser: %s\n' "$lang" >&2; continue ;;
   esac
   if ! "$force" && check_parser "$lang"; then

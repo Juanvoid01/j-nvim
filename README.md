@@ -27,7 +27,19 @@ The script copies `init.lua` to `${XDG_CONFIG_HOME:-$HOME/.config}/nvim/init.lua
 
 ## Optional Tree-sitter highlighting
 
-The installer asks separately about C, C++, Rust and QML. Press Enter to skip any language. Neovim uses working parsers it already has, usually including C. Without a compatible parser and queries, the editor uses regex highlighting. The VS Code Dark+ colors for both modes are in `init.lua`. Headers follow Neovim’s filetype detection.
+Choose optional parsers by number or name, separated by commas or spaces. For example, enter `2,4,5,6,13` for C++, QML, JavaScript, CMake and Lua. Choose **A** for all, or **N** or Enter to skip installation. Neovim still uses compatible parsers already on your machine, including the C and Lua parsers bundled with Neovim 0.9.5.
+
+| Number | Parser | Number | Parser | Number | Parser |
+|---|---|---|---|---|---|
+| 1 | C | 6 | CMake | 11 | Markdown |
+| 2 | C++ | 7 | Python | 12 | Bash |
+| 3 | Rust | 8 | XML | 13 | Lua |
+| 4 | QML | 9 | JSON | | |
+| 5 | JavaScript | 10 | YAML | | |
+
+Both Tree-sitter and regex highlighting use the Dark+ palette in `init.lua`. Qt resource files (`.qrc`) and SVG use XML. Repository manifests (`.repos`) use YAML. Standalone JavaScript files get extra highlighting for Qt’s `.pragma` and `.import` directives. The Markdown parser highlights block structure. Neovim detects CMakeLists.txt, headers and templates such as `.cpp.in` using its filetype rules.
+
+DDS IDL uses regex highlighting for annotations such as `@key` and `@appendable`, fixed-width types and bitfields. It needs no additional parser.
 
 For each selected missing parser, the script downloads a pinned grammar from GitHub and compiles its generated C sources locally. It looks for `CC`, `cc`, `gcc`, `clang` or `g++`. If none is available, install a compiler in another terminal (on Ubuntu, `sudo apt install build-essential`) and choose to recheck, or decline to continue with regex highlighting. No Rust toolchain, Qt SDK or Tree-sitter CLI is needed.
 
@@ -40,7 +52,7 @@ J_NVIM_PARSERS="cpp rust qml" ./install.sh
 J_NVIM_PARSERS=all ./install.sh
 ```
 
-Sources are [tree-sitter-c](https://github.com/tree-sitter/tree-sitter-c), [tree-sitter-cpp](https://github.com/tree-sitter/tree-sitter-cpp), [tree-sitter-rust](https://github.com/tree-sitter/tree-sitter-rust) and [tree-sitter-qmljs](https://github.com/yuja/tree-sitter-qmljs). The installer combines custom highlighting rules embedded in `install.sh` with the downloaded rules and includes the upstream notice as comments in each installed query.
+The grammar repositories and pinned revisions are listed in `install.sh`. The installer combines custom highlighting rules with the available upstream rules and includes the upstream notice as comments in each installed query.
 
 ## Reading text and Markdown
 
