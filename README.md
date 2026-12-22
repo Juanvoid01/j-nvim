@@ -13,6 +13,7 @@ My personal Neovim config in a single `init.lua`, with no third-party plugins. I
 
 - **Neovim** (`nvim`) with the bundled netrw explorer. No plugin manager is needed.
 - **Git** (`git`) for local comparisons, change signs, the explorer and inline blame.
+- **GIO** (`gio`, provided by `libglib2.0-bin` on Ubuntu) for moving explorer entries to Trash. If Trash is unavailable, deletion stops.
 - **Optional GitHub CLI** (`gh`) for PR numbers and base branches. Run `gh auth login` to enable GitHub lookups. Local comparisons work without it.
 
 The installer uses Bash. The installer and config also use `sh` and standard Unix utilities (`cat`, `dirname`, `cmp`, `mkdir`, `cp`, `mv`, `head`, `mktemp`, `rm` and `env`). Tested with Neovim 0.9.5 and Git 2.43.0.
@@ -67,6 +68,17 @@ When you start with `nvim .`, press Enter or click a file to open it on the righ
 The sidebar defaults to 22% of the window width. A single header replaces the netrw banner. It shows the folder name when space permits and counts modified (**M**), added (**A**) and deleted (**D**) files for the selected Git range. The button shows the current view. Click **All files** to filter to changes and their parent folders. Click **Only modified** to return to the full listing. Narrow windows shorten the labels.
 
 Click anywhere on a folder row or press **Enter** to expand or collapse it inline. This leaves the search directory unchanged. Right-click, double-click or press **Shift+Enter** to open the folder as the explorer root. On local X11 sessions with VTE terminals, the explorer checks whether Shift is held when Enter arrives. Use **→** if your terminal cannot distinguish Shift+Enter. Enter on the root name leaves the cursor in place. Select `../` to go up one directory.
+
+Use **Ctrl-click** to select a row without opening it, or move the cursor in the explorer. The highlighted row stays selected when you return to the editor. Click a header button or press its uppercase letter in the explorer.
+
+| Button | Action |
+| --- | --- |
+| **[A]** | Add a file |
+| **[F]** | Create a folder |
+| **[R]** | Rename the selected file or folder |
+| **[D]** or **Delete** | Confirm moving the selection to Trash, including folder contents |
+
+New entries go inside the selected folder, beside the selected file, or in the explorer root on a navigation row. Enter accepts a name and Escape cancels. The root and `../` cannot be renamed or trashed.
 
 **Only modified** automatically expands folders containing changes. Folders you collapse stay closed across saves and Git refreshes. **All files** remembers its own expanded folders for the session.
 
