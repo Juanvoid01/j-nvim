@@ -2801,6 +2801,7 @@ do
     c = "c", cpp = "cpp", rust = "rust", qml = "qmljs", qmljs = "qmljs",
     javascript = "javascript", cmake = "cmake", python = "python", xml = "xml",
     json = "json", yaml = "yaml", markdown = "markdown", sh = "bash", bash = "bash", lua = "lua",
+    elixir = "elixir",
   }
   -- Neovim already detects CMakeLists.txt, .idl and templates like .cpp.in.
   vim.filetype.add({ extension = { qml = "qml", qrc = "xml", svg = "xml", repos = "yaml" } })
@@ -2815,26 +2816,26 @@ do
       end
     end
     paint("#569CD6", "#225db1", "keyword keyword.function keyword.operator keyword.modifier keyword.type storageclass type.qualifier",
-      "cStorageClass cTypedef cStructure cOperator cppStatement cppStorageClass cppModifier cppStructure cppOperator rustKeyword rustTypedef rustStructure rustStorage JQmlKeyword")
-    paint("#569CD6", "#225db1", "type.builtin variable.builtin boolean constant.builtin",
-      "cType cppType cppBoolean rustBoolean rustSelf")
+      "cStorageClass cTypedef cStructure cOperator cppStatement cppStorageClass cppModifier cppStructure cppOperator rustKeyword rustTypedef rustStructure rustStorage JQmlKeyword JElixirKeyword")
+    paint("#569CD6", "#225db1", "type.builtin variable.builtin boolean constant.builtin string.special.symbol",
+      "cType cppType cppBoolean rustBoolean rustSelf JElixirAtom")
     paint("#C586C0", "#783da2", "keyword.return keyword.conditional keyword.repeat keyword.exception conditional repeat",
-      "cStatement cConditional cRepeat cppExceptions rustConditional rustRepeat JQmlFlow")
-    paint("#4EC9B0", "#007267", "type type.definition namespace module constructor", "JCppType JCppScope rustType JQmlType")
+      "cStatement cConditional cRepeat cppExceptions rustConditional rustRepeat JQmlFlow JElixirFlow")
+    paint("#4EC9B0", "#007267", "type type.definition namespace module constructor", "JCppType JCppScope rustType JQmlType JElixirModule")
     paint("#DCDCAA", "#885600", "function function.builtin function.call function.method function.method.call function.signal method method.call",
-      "JCFunction rustFunction rustFuncName rustFuncCall JQmlFunction")
-    paint("#9CDCFE", "#245488", "variable parameter variable.parameter field variable.member property string.special.key", "JCVariable rustIdentifier JQmlIdentifier")
-    paint("#B5CEA8", "#356a20", "number number.float float", "cNumber cFloat cOctal cppNumber cppFloat rustNumber rustFloat JQmlNumber")
-    paint("#CE9178", "#a13e12", "string character", "cString cCharacter cppString cppCharacter cppRawString rustString rustCharacter JQmlString")
+      "JCFunction rustFunction rustFuncName rustFuncCall JQmlFunction JElixirFunction")
+    paint("#9CDCFE", "#245488", "variable parameter variable.parameter field variable.member property string.special.key", "JCVariable rustIdentifier JQmlIdentifier JElixirIdentifier")
+    paint("#B5CEA8", "#356a20", "number number.float float", "cNumber cFloat cOctal cppNumber cppFloat rustNumber rustFloat JQmlNumber JElixirNumber")
+    paint("#CE9178", "#a13e12", "string string.regex character", "cString cCharacter cppString cppCharacter cppRawString rustString rustCharacter JQmlString JElixirString")
     paint("#C586C0", "#a12462", "include preproc define keyword.import keyword.directive keyword.directive.define function.macro",
       "cInclude cPreProc cPreCondit cDefine cppModule rustMacro rustAttribute")
     paint("#C586C0", "#a12462", "constant", "cConstant cppConstant JCConstant rustConstant")
-    paint("#6A9955", "#586879", "comment comment.documentation", "cComment rustCommentLine rustCommentLineDoc JQmlComment")
+    paint("#6A9955", "#586879", "comment comment.documentation comment.doc comment.doc.__attribute__ comment.unused", "cComment rustCommentLine rustCommentLineDoc JQmlComment JElixirComment")
     paint("#D4D4D4", "#404040", "operator punctuation.delimiter punctuation.bracket conditional.ternary", "JCOperator rustOperator")
     paint("#569CD6", "#225db1", "tag text.title markup.heading",
       "xmlTagName xmlEndTag xmlTag luaStatement pythonStatement javaScriptStatement shStatement idlStructure idlType JDdsType")
     paint("#C586C0", "#783da2", "attribute punctuation.special",
-      "JDdsAnnotation JQtDirective luaCond luaRepeat pythonConditional pythonRepeat javaScriptConditional shConditional cmakeCommandConditional")
+      "JDdsAnnotation JQtDirective JElixirAttribute luaCond luaRepeat pythonConditional pythonRepeat javaScriptConditional shConditional cmakeCommandConditional")
     paint("#DCDCAA", "#885600", "", "cmakeCommand luaFunction pythonFunction javaScriptFunction shFunction")
     paint("#9CDCFE", "#245488", "text.uri markup.link",
       "xmlAttrib jsonKeyword yamlBlockMappingKey cmakeVariableValue shVariable luaIdentifier")
@@ -2886,6 +2887,27 @@ do
           vim.bo[buf].syntax = ft
           if lang == "javascript" then
             vim.cmd([[syntax match JQtDirective /^\s*\.\%(pragma\|import\)\>.*$/]])
+          end
+          if lang == "elixir" and not vim.b[buf].current_syntax then
+            -- Neovim 0.9 ships without Elixir syntax.
+            vim.cmd([[
+              syntax match JElixirIdentifier /\<[a-z_]\w*[?!]\?/
+              syntax match JElixirFunction /\<[a-z_]\w*[?!]\?\ze(/
+              syntax match JElixirModule /\<\u\w*\>/
+              syntax match JElixirAtom /:\@<!:\h\w*[?!]\?/
+              syntax match JElixirAtom /\<\h\w*[?!]\?:\ze\_s/
+              syntax match JElixirAttribute /@\h\w*/
+              syntax match JElixirNumber /\<\d[0-9_]*\%(\.\d\+\)\?\>/
+              syntax keyword JElixirKeyword def defp defmodule defmacro defmacrop defstruct defexception defprotocol defimpl defdelegate defguard defguardp defoverridable fn when and or not in quote unquote
+              syntax keyword JElixirAtom true false nil
+              syntax match JElixirFlow /\<\%(do\|end\|if\|else\|unless\|case\|cond\|for\|with\|receive\|try\|catch\|rescue\|after\|raise\|throw\|alias\|import\|require\|use\)\>[?!:]\@!/
+              syntax match JElixirComment /#.*$/
+              syntax region JElixirString start=+"+ skip=+\\.+ end=+"+
+              syntax region JElixirString start=+'+ skip=+\\.+ end=+'+
+              syntax region JElixirString start=+"""+ end=+"""+
+            ]])
+            vim.b[buf].current_syntax = "elixir"
+            return
           end
           if lang ~= "c" and lang ~= "cpp" and lang ~= "qmljs" then return end
           if lang == "qmljs" then

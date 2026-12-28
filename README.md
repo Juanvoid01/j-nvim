@@ -35,10 +35,10 @@ Choose optional parsers by number or name, separated by commas or spaces. For ex
 | 1 | C | 6 | CMake | 11 | Markdown |
 | 2 | C++ | 7 | Python | 12 | Bash |
 | 3 | Rust | 8 | XML | 13 | Lua |
-| 4 | QML | 9 | JSON | | |
+| 4 | QML | 9 | JSON | 14 | Elixir |
 | 5 | JavaScript | 10 | YAML | | |
 
-Both Tree-sitter and regex highlighting use the Dark+ palette in `init.lua`. Qt resource files (`.qrc`) and SVG use XML. Repository manifests (`.repos`) use YAML. Standalone JavaScript files get extra highlighting for Qt’s `.pragma` and `.import` directives. The Markdown parser highlights block structure. Neovim detects CMakeLists.txt, headers and templates such as `.cpp.in` using its filetype rules.
+Both Tree-sitter and regex highlighting use the Dark+ palette in `init.lua`. Qt resource files (`.qrc`) and SVG use XML. Repository manifests (`.repos`) use YAML. Standalone JavaScript files get extra highlighting for Qt’s `.pragma` and `.import` directives. The Markdown parser highlights block structure. Elixir covers `.ex` and `.exs` files; HEEx templates need a separate grammar and are not included. Neovim detects CMakeLists.txt, headers and templates such as `.cpp.in` using its filetype rules.
 
 DDS IDL uses regex highlighting for annotations such as `@key` and `@appendable`, fixed-width types and bitfields. It needs no additional parser.
 

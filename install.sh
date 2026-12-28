@@ -63,8 +63,8 @@ fi
 
 # A normal unattended install stays offline. Select individual parsers with
 # J_NVIM_PARSERS="cpp rust qml" or use "all".
-languages=(c cpp rust qml javascript cmake python xml json yaml markdown bash lua)
-labels=(C C++ Rust QML JavaScript CMake Python XML JSON YAML Markdown Bash Lua)
+languages=(c cpp rust qml javascript cmake python xml json yaml markdown bash lua elixir)
+labels=(C C++ Rust QML JavaScript CMake Python XML JSON YAML Markdown Bash Lua Elixir)
 selected=()
 selection=${J_NVIM_PARSERS:-}
 if [[ -z $selection && -t 0 ]]; then
@@ -82,7 +82,7 @@ for choice in "${choices[@]}"; do
   case $choice in
     A|a|all|All) selected=("${languages[@]}"); break ;;
     N|n|none|None) selected=(); break ;;
-    [1-9]|1[0-3]) choice=${languages[choice-1]} ;;
+    [1-9]|1[0-4]) choice=${languages[choice-1]} ;;
     qmljs) choice=qml ;;
     *)
       for i in "${!labels[@]}"; do
@@ -179,6 +179,21 @@ SCM
 ["if" "else" "return" "for" "while"] @keyword.conditional
 SCM
       ;;
+    elixir) cat <<'SCM'
+
+; Split control flow, imports and literals from the broader upstream captures.
+[(boolean) (nil)] @constant.builtin
+(char) @character
+((call target: (identifier) @keyword.conditional)
+ (#any-of? @keyword.conditional "case" "cond" "for" "if" "receive" "unless" "with"))
+((call target: (identifier) @keyword.exception)
+ (#any-of? @keyword.exception "raise" "reraise" "throw" "try"))
+((call target: (identifier) @keyword.import)
+ (#any-of? @keyword.import "alias" "import" "require" "use"))
+["do" "end" "else"] @keyword.conditional
+["after" "catch" "rescue"] @keyword.exception
+SCM
+      ;;
   esac
 }
 
@@ -250,6 +265,7 @@ for lang in "${selected[@]}"; do
     markdown) repo=tree-sitter-grammars/tree-sitter-markdown; tag=v0.3.2; revision=1c8dea73bc0c996d92dd9ebc30dd388716b1c5db ;;
     bash) repo=tree-sitter/tree-sitter-bash; tag=v0.23.3; revision=487734f87fd87118028a65a4599352fa99c9cde8 ;;
     lua) repo=tree-sitter-grammars/tree-sitter-lua; tag=v0.2.0; revision=99fc677e6971c425e8d407f59c77ab897e585c92 ;;
+    elixir) repo=elixir-lang/tree-sitter-elixir; tag=v0.3.5; revision=e2d9e6e0e76b0c436fa48a0b8c32a031d0cbdf49 ;;
     *) printf 'Unknown parser: %s\n' "$lang" >&2; continue ;;
   esac
   if ! "$force" && check_parser "$lang"; then
